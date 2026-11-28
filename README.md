@@ -60,6 +60,30 @@ Supabase dashboard settings sign-in depends on:
 - Apple provider → Client IDs includes the bundle ID `kwamz.radio`.
 - Google provider → Client IDs lists the web client ID first, then the iOS client ID; "Skip nonce check" on (the iOS Google SDK adds a nonce Supabase can't see).
 
+## Song resolver
+
+`kwamz_core.resolver` turns artist + title (+ optional duration) into a `songs` row: ListenBrainz metadata lookup → recording MBID → MusicBrainz ISRCs → Apple catalog by ISRC, falling back to Apple text search checked against the duration (±3 s). It's shared by the pipeline, ml and the API, and never calls Spotify.
+
+```python
+import psycopg
+from kwamz_core.apple import AppleMusicClient, DeveloperTokenProvider
+from kwamz_core.resolver import SongResolver, match_report
+
+apple = AppleMusicClient(DeveloperTokenProvider(team_id, key_id, private_key), storefront="ca")
+with psycopg.connect(database_url) as conn:
+    resolver = SongResolver(conn, apple)
+    result = resolver.resolve("Artist", "Title", duration_ms=214000)
+    result.song, result.method, result.reason  # song is None when nothing matched
+    conn.commit()  # the resolver never commits
+
+print(match_report(results).summary())  # "18,432 plays, 87% matched"
+```
+
+- `method`: `isrc` (MBID + ISRC + Apple ID), `apple_search` (Apple ID from text search; MBID too when ListenBrainz knew it) or `mbid_only` (not on Apple). Total misses go to `unmatched_songs` with a reason (`not_found`, `ambiguous_apple_match`, `duration_mismatch`).
+- Every lookup is cached in `lookup_cache` (hits kept, misses retried after 30 days). MusicBrainz is held to 1 request/s; ListenBrainz/MusicBrainz get a generic User-Agent.
+- Existing rows are filled in, never replaced: an Apple-ID-only row from in-app search gains its MBID. See `upsert_resolved_song` for the merge rules.
+- Service outages raise (`MetadataUnavailable`, `AppleMusicUnavailable`) instead of being logged as misses.
+
 ## Checks
 
 ```bash
