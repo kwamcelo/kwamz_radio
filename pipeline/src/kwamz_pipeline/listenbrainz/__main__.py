@@ -17,20 +17,18 @@ import pyarrow.parquet as pq
 from kwamz_pipeline.listenbrainz.listens import Window
 
 USER_KEY_ENV = "LISTENBRAINZ_USER_HASH_KEY"
-DEFAULT_YEARS = 3
+# Keep every listen by default: B2 can still pick a period from each session's timestamps.
+# Nothing real predates scrobbling (Last.fm, 2002); earlier stamps are broken device clocks.
+EARLIEST_LISTEN = date(2002, 1, 1)
 
 
 def _day(value: str) -> datetime:
     return datetime.combine(date.fromisoformat(value), time(), tzinfo=UTC)
 
 
-def default_window(today: date, years: int = DEFAULT_YEARS) -> Window:
-    end = datetime.combine(today, time(), tzinfo=UTC)
-    try:
-        start = end.replace(year=end.year - years)
-    except ValueError:  # 29 Feb
-        start = end.replace(year=end.year - years, day=28)
-    return Window(start, end)
+def default_window(today: date) -> Window:
+    """Every plausible listen: from 2002 up to (not including) today."""
+    return Window(_day(EARLIEST_LISTEN.isoformat()), _day(today.isoformat()))
 
 
 def _user_key() -> bytes:
@@ -125,7 +123,9 @@ def main(argv: list[str] | None = None) -> None:
     p = sub.add_parser("sessions", help="filter + sessionise a dump, upload to R2")
     p.add_argument("dump", type=Path, help="listens dump .tar.zst")
     p.add_argument("--out", type=Path, default=Path("data/listenbrainz/out"))
-    p.add_argument("--start", help=f"YYYY-MM-DD, inclusive (default: {DEFAULT_YEARS}y ago)")
+    p.add_argument(
+        "--start", help=f"YYYY-MM-DD, inclusive (default: {EARLIEST_LISTEN}, i.e. all listens)"
+    )
     p.add_argument("--end", help="YYYY-MM-DD, exclusive (default: today)")
     p.add_argument("--buckets", type=int, default=256, help="user buckets (memory vs files)")
     p.add_argument("--no-upload", action="store_true", help="skip the R2 upload")

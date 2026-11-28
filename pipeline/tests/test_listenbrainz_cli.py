@@ -48,8 +48,7 @@ def test_sessions_command_needs_the_hash_key(
     assert fixture_dump.exists()
 
 
-def test_default_window_is_last_three_years() -> None:
+def test_default_window_keeps_every_listen_up_to_today() -> None:
     window = default_window(date(2026, 11, 28))
-    assert window.start == datetime(2023, 11, 28, tzinfo=UTC)
+    assert window.start == datetime(2002, 1, 1, tzinfo=UTC)
     assert window.end == datetime(2026, 11, 28, tzinfo=UTC)
-    assert default_window(date(2028, 2, 29)).start == datetime(2025, 2, 28, tzinfo=UTC)

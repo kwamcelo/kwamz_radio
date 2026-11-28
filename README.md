@@ -64,7 +64,7 @@ Supabase dashboard settings sign-in depends on:
 
 `kwamz_pipeline.listenbrainz` turns a ListenBrainz listens dump (CC0) into listening sessions for item2vec, and fills `artists` / `similar_artists` for the seed fallbacks. It never extracts the dump: the `.tar.zst` is streamed line by line, and sessionising runs one user bucket at a time, so memory stays bounded.
 
-1. **Filter:** keep listens with a recording MBID (server-side `mbid_mapping` first, client-submitted `additional_info` otherwise) inside a date window, `[--start, --end)`, defaulting to the last 3 years.
+1. **Filter:** keep listens with a recording MBID (server-side `mbid_mapping` first, client-submitted `additional_info` otherwise) inside a date window, `[--start, --end)`, defaulting to every listen (2002 onwards; earlier timestamps are broken clocks) up to today. B2 can still choose a period from the session timestamps.
 2. **Sessionise per user:** drop exact duplicates (same user, time and recording); a gap of more than 30 min starts a new session; drop sessions with fewer than 3 tracks.
 3. **Write** `data/listenbrainz/out/<dump name>/`:
    - `sessions/year=YYYY/month=MM/part-NNNN.parquet` with `user_hash, session_id, ts, recording_mbid, artist_mbid`, partitioned by the month each session starts. `user_hash` is a keyed HMAC of the ListenBrainz user, so no user names are written. `session_id` is deterministic.
