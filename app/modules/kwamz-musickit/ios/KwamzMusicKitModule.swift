@@ -41,12 +41,7 @@ public class KwamzMusicKitModule: Module {
     /// Replaces the queue with these catalog songs, in order, and returns the ids that
     /// could actually be queued (songs missing from the user's storefront are dropped).
     AsyncFunction("setQueue") { (appleIds: [String], startIndex: Int) async throws -> [String] in
-      let request = MusicCatalogResourceRequest<Song>(
-        matching: \.id, memberOf: appleIds.map { MusicItemID($0) })
-      let response = try await request.response()
-      let byId = Dictionary(
-        response.items.map { ($0.id.rawValue, $0) }, uniquingKeysWith: { first, _ in first })
-      let songs = appleIds.compactMap { byId[$0] }
+      let songs = try await Self.catalogSongs(appleIds)
       guard !songs.isEmpty else { return [] }
 
       let wanted = appleIds.indices.contains(startIndex) ? appleIds[startIndex] : nil
@@ -58,6 +53,15 @@ public class KwamzMusicKitModule: Module {
         self.observeQueue()
       }
       try await self.player.prepareToPlay()
+      return songs.map { $0.id.rawValue }
+    }
+
+    /// Adds these catalog songs to the end of the current queue, without interrupting what
+    /// is playing, and returns the ids that could be queued.
+    AsyncFunction("appendToQueue") { (appleIds: [String]) async throws -> [String] in
+      let songs = try await Self.catalogSongs(appleIds)
+      guard !songs.isEmpty else { return [] }
+      try await self.player.queue.insert(songs, position: .tail)
       return songs.map { $0.id.rawValue }
     }
 
@@ -94,6 +98,16 @@ public class KwamzMusicKitModule: Module {
     Function("getPositionMs") { () -> Double in
       self.player.playbackTime * 1000
     }
+  }
+
+  /// The catalog songs for these ids, in the same order; ids not in the storefront are dropped.
+  private static func catalogSongs(_ appleIds: [String]) async throws -> [Song] {
+    let request = MusicCatalogResourceRequest<Song>(
+      matching: \.id, memberOf: appleIds.map { MusicItemID($0) })
+    let response = try await request.response()
+    let byId = Dictionary(
+      response.items.map { ($0.id.rawValue, $0) }, uniquingKeysWith: { first, _ in first })
+    return appleIds.compactMap { byId[$0] }
   }
 
   // MARK: - events

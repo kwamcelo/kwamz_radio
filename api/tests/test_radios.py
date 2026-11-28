@@ -1,6 +1,7 @@
 import uuid
 from collections.abc import Callable
 
+import psycopg
 from fastapi.testclient import TestClient
 
 from kwamz_core.songs import SongId
@@ -173,3 +174,42 @@ def test_tracks_show_the_users_own_likes_and_bans(
     assert flags[banned] == (False, True)  # another user's like doesn't show
     assert all(f == (False, False) for s, f in flags.items() if s not in {liked, banned})
     assert [t["song"]["id"] for t in tracks] == track_ids(radio)  # order is unchanged
+
+
+def test_keep_going_excludes_every_radio_in_the_chain(
+    client: TestClient,
+    user: User,
+    catalog: list[SongId],
+    generator: FakeGenerator,
+    db: psycopg.Connection,
+) -> None:
+    for i in range(20):  # 3 radios x 20 + the seed needs more than the 50-song catalog
+        row = db.execute(
+            "insert into songs (title, artist) values (%s, 'Extra') returning id", (f"Extra {i}",)
+        ).fetchone()
+        assert row is not None
+        generator.pool.append(row[0])
+    first = create(client, user, catalog[0])
+    second = create(client, user, catalog[0], parent=first["id"])
+    third = create(client, user, catalog[0], parent=second["id"])
+
+    assert third["parent_radio_id"] == second["id"]
+    assert len(third["tracks"]) == 20
+    earlier = set(track_ids(first)) | set(track_ids(second))
+    assert not earlier & set(track_ids(third))
+    assert str(catalog[0]) not in track_ids(third)  # never the seed
+    # Every radio in the chain is unchanged, so each replays exactly as it was.
+    for radio in (first, second):
+        assert client.get(f"/radios/{radio['id']}", headers=user.headers).json() == radio
+
+
+def test_list_shows_continuations_newest_first(
+    client: TestClient, user: User, catalog: list[SongId]
+) -> None:
+    first = create(client, user, catalog[0])
+    second = create(client, user, catalog[0], parent=first["id"])
+
+    listed = client.get("/radios", headers=user.headers).json()
+
+    assert [r["id"] for r in listed] == [second["id"], first["id"]]
+    assert listed[0]["parent_radio_id"] == first["id"]

@@ -58,6 +58,7 @@ export class FakePlayer implements Player {
   load = jest.fn(async (songs: Song[], _startIndex: number) =>
     songs.filter((s) => !this.unplayable.has(s.id)),
   );
+  append = jest.fn(async (songs: Song[]) => songs.filter((s) => !this.unplayable.has(s.id)));
   play = jest.fn(async () => this.emit({ type: "status", status: "playing" }));
   pause = jest.fn(async () => this.emit({ type: "status", status: "paused" }));
   seek = jest.fn(async (_positionMs: number) => {});

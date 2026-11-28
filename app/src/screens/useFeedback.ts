@@ -1,4 +1,5 @@
-// ❤️ / 🚫 / ➕ state for one radio's tracks, kept in sync with the API and logged as events.
+// Like / ban / add-to-library state for the tracks on a radio screen (a radio and any
+// continuations shown with it), kept in sync with the API and logged as events.
 import { useEffect, useMemo, useState } from "react";
 
 import type { Radio, Song } from "../api/client";
@@ -10,7 +11,7 @@ import { usePrefs } from "../prefs";
 
 type Flags = { liked: boolean; banned: boolean };
 
-export function useFeedback(radio: Radio | null) {
+export function useFeedback(radios: Radio[]) {
   const api = useApi();
   const player = usePlayer();
   const prefs = usePrefs();
@@ -22,8 +23,11 @@ export function useFeedback(radio: Radio | null) {
   /** The song waiting for the user to accept the library warning. */
   const [confirming, setConfirming] = useState<Song | null>(null);
   const saved = useMemo(
-    () => new Map(radio?.tracks.map((t) => [t.song.id, { liked: t.liked, banned: t.banned }])),
-    [radio],
+    () =>
+      new Map(
+        radios.flatMap((r) => r.tracks.map((t) => [t.song.id, { liked: t.liked, banned: t.banned }])),
+      ),
+    [radios],
   );
   const flagsOf = (song: Song): Flags =>
     changed.get(song.id) ?? saved.get(song.id) ?? { liked: false, banned: false };
@@ -39,6 +43,7 @@ export function useFeedback(radio: Radio | null) {
   /** A feedback event about a song in this radio, with where playback was if it's playing. */
   function logAbout(type: LoggedEvent["type"], song: Song) {
     const now = tracker.playing();
+    const radio = radios.find((r) => r.tracks.some((t) => t.song.id === song.id));
     const track = radio?.tracks.find((t) => t.song.id === song.id);
     log({
       type,
@@ -89,6 +94,7 @@ export function useFeedback(radio: Radio | null) {
       setError("Couldn't save that. Try again.");
       return;
     }
+    tracker.setBanned(song.id, banning);
     if (!banning) return; // there is no unban event
     logAbout("ban", song);
     if (tracker.playing()?.songId === song.id) {

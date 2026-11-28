@@ -9,6 +9,7 @@ export default function SearchRoute() {
   return (
     <SearchScreen
       onOpenRadio={(id) => router.push({ pathname: "/radio/[id]", params: { id } })}
+      onMyRadios={() => router.push("/radios")}
       onSignOut={() => auth.signOut()}
     />
   );

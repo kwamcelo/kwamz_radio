@@ -6,9 +6,13 @@ import { describeError, useApi } from "../api/context";
 import { Screen } from "../components/Screen";
 import { SongRow } from "../components/SongRow";
 
-type Props = { onOpenRadio: (radioId: string) => void; onSignOut?: () => void };
+type Props = {
+  onOpenRadio: (radioId: string) => void;
+  onMyRadios?: () => void;
+  onSignOut?: () => void;
+};
 
-export function SearchScreen({ onOpenRadio, onSignOut }: Props) {
+export function SearchScreen({ onOpenRadio, onMyRadios, onSignOut }: Props) {
   const api = useApi();
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<Song[] | null>(null);
@@ -49,6 +53,7 @@ export function SearchScreen({ onOpenRadio, onSignOut }: Props) {
   return (
     <Screen
       title="Search"
+      left={onMyRadios && { label: "My radios", onPress: onMyRadios, testID: "my-radios" }}
       right={onSignOut && { label: "Sign out", onPress: onSignOut, testID: "sign-out" }}
     >
       <TextInput

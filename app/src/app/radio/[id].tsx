@@ -7,6 +7,7 @@ export default function RadioRoute() {
   const { id } = useLocalSearchParams<{ id: string }>();
   return (
     <RadioScreen
+      key={id}
       radioId={id}
       onBack={() => router.back()}
       onOpenRadio={(next) => router.push({ pathname: "/radio/[id]", params: { id: next } })}

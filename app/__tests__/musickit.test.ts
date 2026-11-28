@@ -12,6 +12,7 @@ function fakeNative(overrides: Partial<Record<keyof MusicKit, unknown>> = {}) {
     requestAuthorization: jest.fn(async () => "authorized"),
     canPlayCatalogContent: jest.fn(async () => true),
     setQueue: jest.fn(async (ids: string[]) => ids),
+    appendToQueue: jest.fn(async (ids: string[]) => ids),
     play: jest.fn(async () => {}),
     pause: jest.fn(async () => {}),
     skipToNext: jest.fn(async () => {}),
@@ -102,4 +103,26 @@ test("controls pass through to the native player", async () => {
   expect(mock.skipToNext).toHaveBeenCalled();
   expect(mock.seek).toHaveBeenCalledWith(5000);
   expect(player.positionMs()).toBe(1234);
+});
+
+test("append adds playable songs to the end of the queue and reports them by song id", async () => {
+  const a = song("A");
+  const b = song("B");
+  const noApple = song("No Apple", { apple_id: null });
+  const gone = song("Not in storefront");
+  const { native, mock, listeners } = fakeNative({
+    appendToQueue: jest.fn(async (ids: string[]) => ids.filter((id) => id !== gone.apple_id)),
+  });
+  const player = new MusicKitPlayer(native);
+  await player.load([a], 0);
+  const events: PlayerEvent[] = [];
+  player.subscribe((e) => events.push(e));
+
+  const added = await player.append([b, noApple, gone]);
+
+  expect(mock.appendToQueue).toHaveBeenCalledWith([b.apple_id, gone.apple_id]);
+  expect(mock.setQueue).toHaveBeenCalledTimes(1); // the playing queue isn't replaced
+  expect(added).toEqual([b]);
+  listeners.onNowPlayingChange({ appleId: b.apple_id } as never);
+  expect(events).toEqual([{ type: "track", songId: b.id }]);
 });
