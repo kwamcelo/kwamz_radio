@@ -47,7 +47,7 @@ test("a song that plays to the end logs play_start, progress and complete", () =
     durationMs: 25_000,
   });
   tracker.begin(radio);
-  tracker.loaded(songs);
+  tracker.loaded(songs, songs);
   player.emit({ type: "status", status: "playing" });
   startSong(0);
 
@@ -70,7 +70,7 @@ test("a song that plays to the end logs play_start, progress and complete", () =
 test("Next in the app logs a skip with where it happened", () => {
   const { player, tracker, radio, songs, logged, play, startSong } = setup();
   tracker.begin(radio);
-  tracker.loaded(songs);
+  tracker.loaded(songs, songs);
   player.emit({ type: "status", status: "playing" });
   startSong(2);
   play(7_000);
@@ -90,7 +90,7 @@ test("Next in the app logs a skip with where it happened", () => {
 test("skipping from the lock screen is a skip too", () => {
   const { player, tracker, radio, songs, logged, play, startSong } = setup();
   tracker.begin(radio);
-  tracker.loaded(songs);
+  tracker.loaded(songs, songs);
   player.emit({ type: "status", status: "playing" });
   startSong(0);
   play(40_000);
@@ -103,7 +103,7 @@ test("skipping from the lock screen is a skip too", () => {
 test("pause and seeks are logged", () => {
   const { player, tracker, radio, songs, logged, play, wait, startSong, types } = setup();
   tracker.begin(radio);
-  tracker.loaded(songs);
+  tracker.loaded(songs, songs);
   player.emit({ type: "status", status: "playing" });
   startSong(0);
   play(3_000);
@@ -122,7 +122,7 @@ test("pause and seeks are logged", () => {
 test("nothing is logged while paused, and play_start waits for playback", () => {
   const { player, tracker, radio, songs, play, startSong, types } = setup();
   tracker.begin(radio);
-  tracker.loaded(songs);
+  tracker.loaded(songs, songs);
   startSong(0); // loaded but not playing yet
 
   play(30_000);
@@ -136,7 +136,7 @@ test("songs the player couldn't queue are logged as unavailable", () => {
   const { tracker, radio, songs, logged } = setup();
 
   tracker.begin(radio);
-  tracker.loaded([songs[0], songs[2], songs[3]]);
+  tracker.loaded(songs, [songs[0], songs[2], songs[3]]);
 
   expect(logged).toEqual([
     expect.objectContaining({ type: "unavailable", song_id: songs[1].id, radio_position: 1 }),
@@ -147,7 +147,7 @@ test("songs the player couldn't queue are logged as unavailable", () => {
 test("a song that never started is neither skipped nor completed", () => {
   const { tracker, radio, songs, startSong, types } = setup();
   tracker.begin(radio);
-  tracker.loaded(songs);
+  tracker.loaded(songs, songs);
   startSong(0);
   tracker.markSkip();
   startSong(1);
@@ -158,7 +158,7 @@ test("a song that never started is neither skipped nor completed", () => {
 test("the brief pause while the player changes songs is not logged", () => {
   const { player, tracker, radio, songs, play, startSong, types } = setup();
   tracker.begin(radio);
-  tracker.loaded(songs);
+  tracker.loaded(songs, songs);
   player.emit({ type: "status", status: "playing" });
   startSong(0);
   play(5_000);
@@ -175,7 +175,7 @@ test("the brief pause while the player changes songs is not logged", () => {
 test("a new queue loaded while music is already playing is tracked from its first song", () => {
   const { player, tracker, radio, songs, logged, play, startSong, types } = setup();
   tracker.begin(radio);
-  tracker.loaded(songs);
+  tracker.loaded(songs, songs);
   player.emit({ type: "status", status: "playing" });
   startSong(0);
   play(4_000);
@@ -184,7 +184,7 @@ test("a new queue loaded while music is already playing is tracked from its firs
   tracker.markSkip();
   tracker.begin(radio);
   startSong(3);
-  tracker.loaded(songs);
+  tracker.loaded(songs, songs);
   play(11_000);
 
   expect(types()).toEqual(["play_start", "skip", "play_start", "progress"]);
@@ -201,4 +201,34 @@ test("the player is listened to once, however many queues are loaded", () => {
   tracker.begin(radio);
 
   expect(subscribe).toHaveBeenCalledTimes(1);
+});
+
+test("a song banned while queued is skipped when reached, and nothing is logged for it", () => {
+  const { player, tracker, radio, songs, play, startSong, types } = setup();
+  tracker.begin(radio);
+  tracker.loaded(songs, songs);
+  player.emit({ type: "status", status: "playing" });
+  startSong(0);
+  tracker.setBanned(songs[1].id, true);
+  play(3_000);
+
+  startSong(1); // the queue reaches the banned song
+  expect(player.next).toHaveBeenCalledTimes(1);
+  startSong(2);
+
+  expect(types()).toEqual(["play_start", "skip", "play_start"]);
+  expect(tracker.isBanned(songs[1].id)).toBe(true);
+});
+
+test("an unbanned song plays normally again", () => {
+  const { player, tracker, radio, songs, startSong, types } = setup();
+  radio.tracks[1].banned = true;
+  tracker.begin(radio);
+  tracker.setBanned(songs[1].id, false);
+  player.emit({ type: "status", status: "playing" });
+
+  startSong(1);
+
+  expect(player.next).not.toHaveBeenCalled();
+  expect(types()).toEqual(["play_start"]);
 });

@@ -19,6 +19,9 @@ export interface Player {
    * May ask the user for permission (e.g. Apple Music) the first time.
    */
   load(songs: Song[], startIndex: number): Promise<Song[]>;
+  /** Adds `songs` to the end of the loaded queue without interrupting playback. Resolves
+   * to the songs that can play, like `load`. */
+  append(songs: Song[]): Promise<Song[]>;
   play(): Promise<void>;
   pause(): Promise<void>;
   seek(positionMs: number): Promise<void>;

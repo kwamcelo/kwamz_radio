@@ -86,3 +86,14 @@ test("sign out is in the top bar when offered", async () => {
 
   expect(onSignOut).toHaveBeenCalled();
 });
+
+test("My radios opens the saved radios", async () => {
+  const onMyRadios = jest.fn();
+  await renderScreen(<SearchScreen onOpenRadio={jest.fn()} onMyRadios={onMyRadios} />, {
+    api: fakeApi({}),
+  });
+
+  await fireEvent.press(screen.getByTestId("my-radios"));
+
+  expect(onMyRadios).toHaveBeenCalled();
+});

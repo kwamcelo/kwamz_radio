@@ -22,13 +22,16 @@ type Current = {
 };
 
 export class PlaybackTracker {
-  private radio: Radio | null = null;
-  private positions = new Map<string, number>();
+  /** Which radio, and where in it, each queued song comes from (a queue can span a
+   * radio and its continuations). */
+  private places = new Map<string, { radioId: string; position: number }>();
   private songs = new Map<string, Song>();
   private current: Current | null = null;
   private status: PlayerStatus = "idle";
   private skipRequested = false;
   private pendingPause: { song: Song; positionMs: number; at: number } | null = null;
+  /** Songs the user banned: the queue keeps them (radios never change), playback skips them. */
+  private banned = new Set<string>();
   private lastTick = 0;
   private interval: ReturnType<typeof setInterval> | null = null;
   private unsubscribe: (() => void) | null = null;
@@ -44,14 +47,18 @@ export class PlaybackTracker {
    * keeps listening to the player (it only reports changes, so a listener that starts
    * late misses what's already playing).
    */
-  begin(radio: Radio): void {
+  begin(
+    radio: Radio,
+    banned: Iterable<string> = radio.tracks.filter((t) => t.banned).map((t) => t.song.id),
+  ): void {
     if (this.current) this.finish(this.current);
     this.current = null;
     this.skipRequested = false;
     this.pendingPause = null;
-    this.radio = radio;
-    this.positions = new Map(radio.tracks.map((t) => [t.song.id, t.position]));
-    this.songs = new Map(radio.tracks.map((t) => [t.song.id, t.song]));
+    this.places = new Map();
+    this.songs = new Map();
+    this.banned = new Set();
+    this.extend(radio, banned);
     if (!this.unsubscribe) {
       this.unsubscribe = this.player.subscribe((event) => {
         if (event.type === "status") this.onStatus(event.status);
@@ -62,12 +69,34 @@ export class PlaybackTracker {
     this.lastTick = this.now();
   }
 
-  /** After loading: `loaded` is what the player accepted; the rest are unavailable. */
-  loaded(loaded: Song[]): void {
-    const playable = new Set(loaded.map((s) => s.id));
-    for (const track of this.radio?.tracks ?? []) {
-      if (!playable.has(track.song.id)) this.emit("unavailable", track.song, 0);
+  /** The queue now also plays `radio` (a continuation appended to the end). */
+  extend(
+    radio: Radio,
+    banned: Iterable<string> = radio.tracks.filter((t) => t.banned).map((t) => t.song.id),
+  ): void {
+    for (const t of radio.tracks) {
+      this.places.set(t.song.id, { radioId: radio.id, position: t.position });
+      this.songs.set(t.song.id, t.song);
     }
+    for (const id of banned) this.banned.add(id);
+  }
+
+  /** After loading: of the `requested` songs, those missing from `loaded` are unavailable. */
+  loaded(requested: Song[], loaded: Song[]): void {
+    const playable = new Set(loaded.map((s) => s.id));
+    for (const song of requested) {
+      if (!playable.has(song.id)) this.emit("unavailable", song, 0);
+    }
+  }
+
+  /** Keep the banned list current, so a song banned while queued is skipped when reached. */
+  setBanned(songId: string, banned: boolean): void {
+    if (banned) this.banned.add(songId);
+    else this.banned.delete(songId);
+  }
+
+  isBanned(songId: string): boolean {
+    return this.banned.has(songId);
   }
 
   /** Stop listening altogether (sign-out). */
@@ -97,8 +126,8 @@ export class PlaybackTracker {
   /** Common fields for an event about `song` in the tracked radio. */
   context(song: Song): Pick<LoggedEvent, "radio_id" | "radio_position" | "provider"> {
     return {
-      radio_id: this.radio?.id ?? null,
-      radio_position: this.positions.get(song.id) ?? null,
+      radio_id: this.places.get(song.id)?.radioId ?? null,
+      radio_position: this.places.get(song.id)?.position ?? null,
       provider: this.player.provider,
     };
   }
@@ -125,6 +154,12 @@ export class PlaybackTracker {
     this.pendingPause = null; // it was the song change, not the user
     if (this.current) this.finish(this.current);
     const song = songId ? this.songs.get(songId) : undefined;
+    if (song && this.banned.has(song.id)) {
+      // Skipped by the app, not the user: nothing is logged for it.
+      this.current = null;
+      void this.player.next().catch(() => null);
+      return;
+    }
     this.current = song ? { song, started: false, positionMs: 0, sinceProgressMs: 0 } : null;
     this.lastTick = this.now();
     if (this.current && this.status === "playing") this.playStart(this.current);

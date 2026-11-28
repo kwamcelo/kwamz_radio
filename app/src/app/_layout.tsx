@@ -33,6 +33,7 @@ export default function RootLayout() {
       <Stack.Protected guard={signedIn}>
         <Stack.Screen name="index" />
         <Stack.Screen name="radio/[id]" />
+        <Stack.Screen name="radios" />
       </Stack.Protected>
       <Stack.Protected guard={!signedIn}>
         <Stack.Screen name="sign-in" />
