@@ -2,6 +2,10 @@
 
 import hashlib
 import re
+import threading
+import time
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Literal
 
@@ -42,42 +46,152 @@ def _expected_sha256(client: httpx.Client, url: str) -> str | None:
     return match.group(0) if match else None
 
 
-def download(client: httpx.Client, url: str, dest_dir: Path) -> Path:
-    """Stream `url` into `dest_dir`, resuming a partial `.part` file, and verify its sha256.
+def download(
+    client: httpx.Client,
+    url: str,
+    dest_dir: Path,
+    *,
+    connections: int = 4,
+    segment_bytes: int = 64 << 20,
+    retries: int = 5,
+    progress: Callable[[int, int], None] | None = None,
+) -> Path:
+    """Download `url` into `dest_dir` and verify its sha256; returns the finished file.
 
-    Returns the path of the finished file. Raises ValueError on a checksum mismatch
-    (and removes the corrupt file).
+    The MetaBrainz mirror is slow per connection (a few MB/s at best) and refuses more than
+    about 6 at once from one address (503, retried), so the file is fetched as
+    `segment_bytes` pieces over `connections` parallel range requests, each written at its
+    own offset of one `.part` file. Finished pieces are listed in `.part.done`, so an
+    interrupted download resumes where it stopped. Servers without range support get a
+    single stream. Raises ValueError on a checksum mismatch (and removes the corrupt file).
     """
     dest_dir.mkdir(parents=True, exist_ok=True)
     dest = dest_dir / url.rsplit("/", 1)[-1]
     if dest.exists():
         return dest
     part = dest.with_name(dest.name + ".part")
+    done_file = dest.with_name(dest.name + ".part.done")
     expected = _expected_sha256(client, url)
 
-    digest = hashlib.sha256()
-    offset = 0
-    if part.exists():
-        with part.open("rb") as existing:
-            while chunk := existing.read(_CHUNK):
-                digest.update(chunk)
-                offset += len(chunk)
+    size = _ranged_size(client, url)
+    if size is None:
+        done_file.unlink(missing_ok=True)
+        _download_stream(client, url, part)
+    else:
+        _download_segments(
+            client, url, part, done_file, size, connections, segment_bytes, retries, progress
+        )
 
+    if expected is not None and _sha256(part) != expected:
+        part.unlink()
+        done_file.unlink(missing_ok=True)
+        raise ValueError(f"sha256 mismatch for {url}")
+    part.rename(dest)
+    done_file.unlink(missing_ok=True)
+    return dest
+
+
+def _ranged_size(client: httpx.Client, url: str) -> int | None:
+    """The file's size if the server answers range requests, else None."""
+    with client.stream("GET", url, headers={"Range": "bytes=0-0"}) as response:
+        if response.status_code != 206:
+            return None
+        total = response.headers.get("Content-Range", "").rpartition("/")[2]
+        return int(total) if total.isdigit() else None
+
+
+def _download_segments(
+    client: httpx.Client,
+    url: str,
+    part: Path,
+    done_file: Path,
+    size: int,
+    connections: int,
+    segment_bytes: int,
+    retries: int,
+    progress: Callable[[int, int], None] | None,
+) -> None:
+    segments = [
+        (i, start, min(start + segment_bytes, size))
+        for i, start in enumerate(range(0, size, segment_bytes))
+    ]
+    done = _finished_segments(part, done_file, segments)
+    if not part.exists():
+        part.touch()
+    with part.open("r+b") as out:
+        out.truncate(size)
+    lock = threading.Lock()
+    fetched = [sum(end - start for i, start, end in segments if i in done)]
+    if progress:
+        progress(fetched[0], size)
+
+    def fetch(segment: tuple[int, int, int]) -> None:
+        index, start, end = segment
+        attempt = 0
+        while True:
+            try:
+                data = _get_range(client, url, start, end)
+                break
+            except (httpx.HTTPError, ValueError):
+                if attempt == retries:
+                    raise
+                time.sleep(min(2**attempt, 30))
+                attempt += 1
+        with lock:
+            with part.open("r+b") as out:
+                out.seek(start)
+                out.write(data)
+            with done_file.open("a") as log:
+                log.write(f"{index}\n")
+            fetched[0] += end - start
+            if progress:
+                progress(fetched[0], size)
+
+    todo = [s for s in segments if s[0] not in done]
+    with ThreadPoolExecutor(max_workers=connections) as pool:
+        for future in [pool.submit(fetch, s) for s in todo]:
+            future.result()  # re-raises the first failure; finished pieces stay recorded
+
+
+def _get_range(client: httpx.Client, url: str, start: int, end: int) -> bytes:
+    response = client.get(url, headers={"Range": f"bytes={start}-{end - 1}"}, timeout=120)
+    response.raise_for_status()
+    if response.status_code != 206 or len(response.content) != end - start:
+        raise ValueError(f"bad range response for bytes {start}-{end - 1}")
+    return response.content
+
+
+def _finished_segments(
+    part: Path, done_file: Path, segments: list[tuple[int, int, int]]
+) -> set[int]:
+    if done_file.exists():
+        return {int(line) for line in done_file.read_text().split()}
+    if not part.exists():
+        return set()
+    # A `.part` from the old single-stream download: its first bytes are complete.
+    have = part.stat().st_size
+    done = {i for i, _, end in segments if end <= have}
+    done_file.write_text("".join(f"{i}\n" for i in sorted(done)))
+    return done
+
+
+def _download_stream(client: httpx.Client, url: str, part: Path) -> None:
+    offset = part.stat().st_size if part.exists() else 0
     headers = {"Range": f"bytes={offset}-"} if offset else {}
     with client.stream("GET", url, headers=headers, timeout=None) as response:
         if response.status_code == 416:  # already complete
-            pass
-        else:
-            response.raise_for_status()
-            if offset and response.status_code != 206:  # server ignored Range: restart
-                digest, offset = hashlib.sha256(), 0
-            with part.open("ab" if offset else "wb") as out:
-                for chunk in response.iter_bytes(_CHUNK):
-                    out.write(chunk)
-                    digest.update(chunk)
+            return
+        response.raise_for_status()
+        if offset and response.status_code != 206:  # server ignored Range: restart
+            offset = 0
+        with part.open("ab" if offset else "wb") as out:
+            for chunk in response.iter_bytes(_CHUNK):
+                out.write(chunk)
 
-    if expected is not None and digest.hexdigest() != expected:
-        part.unlink()
-        raise ValueError(f"sha256 mismatch for {url}")
-    part.rename(dest)
-    return dest
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        while chunk := f.read(_CHUNK):
+            digest.update(chunk)
+    return digest.hexdigest()

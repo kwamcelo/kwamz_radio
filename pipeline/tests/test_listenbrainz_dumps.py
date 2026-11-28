@@ -1,5 +1,8 @@
 import hashlib
+import threading
+import time
 from pathlib import Path
+from typing import Any
 
 import httpx
 import pytest
@@ -36,53 +39,153 @@ def test_user_agent_is_generic() -> None:
 
 
 URL = "https://example.org/dumps/listens.tar.zst"
-PAYLOAD = bytes(range(256)) * 1000
+PAYLOAD = bytes(range(256)) * 1000  # 256,000 bytes
+SHA = hashlib.sha256(PAYLOAD).hexdigest()
+SEGMENT = 10_000  # 26 pieces in the tests
 
 
-def serve(payload: bytes, sha: str | None, seen: list[httpx.Request]) -> httpx.MockTransport:
-    def handler(request: httpx.Request) -> httpx.Response:
-        seen.append(request)
+class Mirror:
+    """A fake dump server: answers single ranges like the MetaBrainz mirror, records every
+    request, can fail chosen ranges, and measures how many requests overlap."""
+
+    def __init__(
+        self, payload: bytes = PAYLOAD, sha: str | None = SHA, *, ranges: bool = True
+    ) -> None:
+        self.payload, self.sha, self.ranges = payload, sha, ranges
+        self.seen: list[httpx.Request] = []
+        self.fail_once: set[int] = set()
+        self.active = 0
+        self.max_active = 0
+        self._lock = threading.Lock()
+
+    def handler(self, request: httpx.Request) -> httpx.Response:
+        with self._lock:
+            self.seen.append(request)
         if request.url.path.endswith(".sha256"):
-            if sha is None:
+            if self.sha is None:
                 return httpx.Response(404)
-            return httpx.Response(200, text=f"{sha}  listens.tar.zst\n")
-        if range_header := request.headers.get("Range"):
-            start = int(range_header.removeprefix("bytes=").rstrip("-"))
-            return httpx.Response(206, content=payload[start:])
-        return httpx.Response(200, content=payload)
+            return httpx.Response(200, text=f"{self.sha}  listens.tar.zst\n")
+        range_header = request.headers.get("Range")
+        if not (self.ranges and range_header):
+            return httpx.Response(200, content=self.payload)
+        first, _, last = range_header.removeprefix("bytes=").partition("-")
+        start = int(first)
+        end = int(last) + 1 if last else len(self.payload)
+        with self._lock:
+            if start in self.fail_once:
+                self.fail_once.discard(start)
+                return httpx.Response(503)
+            self.active += 1
+            self.max_active = max(self.max_active, self.active)
+        time.sleep(0.005)  # long enough for parallel requests to overlap
+        with self._lock:
+            self.active -= 1
+        return httpx.Response(
+            206,
+            content=self.payload[start:end],
+            headers={"Content-Range": f"bytes {start}-{end - 1}/{len(self.payload)}"},
+        )
 
-    return httpx.MockTransport(handler)
+    def client(self) -> httpx.Client:
+        return make_client(transport=httpx.MockTransport(self.handler))
+
+    def data_ranges(self) -> list[str]:
+        return [
+            r.headers["Range"]
+            for r in self.seen
+            if "Range" in r.headers and r.headers["Range"] != "bytes=0-0"
+        ]
 
 
-def test_download_verifies_checksum(tmp_path: Path) -> None:
-    seen: list[httpx.Request] = []
-    sha = hashlib.sha256(PAYLOAD).hexdigest()
-    path = download(make_client(transport=serve(PAYLOAD, sha, seen)), URL, tmp_path)
+def fetch(mirror: Mirror, dest: Path, **kwargs: Any) -> Path:
+    kwargs.setdefault("segment_bytes", SEGMENT)
+    return download(mirror.client(), URL, dest, **kwargs)
+
+
+def test_download_fetches_pieces_in_parallel_and_verifies_checksum(tmp_path: Path) -> None:
+    mirror = Mirror()
+    seen_progress: list[tuple[int, int]] = []
+
+    path = fetch(
+        mirror, tmp_path, connections=8, progress=lambda h, t: seen_progress.append((h, t))
+    )
+
     assert path == tmp_path / "listens.tar.zst"
     assert path.read_bytes() == PAYLOAD
-    assert not (tmp_path / "listens.tar.zst.part").exists()
+    assert sorted(tmp_path.iterdir()) == [path]  # no .part / .part.done left behind
+    assert len(mirror.data_ranges()) == 26
+    assert mirror.data_ranges()[0].startswith("bytes=") and "-" in mirror.data_ranges()[0]
+    assert mirror.max_active > 1
+    assert seen_progress[-1] == (len(PAYLOAD), len(PAYLOAD))
 
 
-def test_download_resumes_a_partial_file(tmp_path: Path) -> None:
-    (tmp_path / "listens.tar.zst.part").write_bytes(PAYLOAD[:1000])
-    seen: list[httpx.Request] = []
-    sha = hashlib.sha256(PAYLOAD).hexdigest()
-    path = download(make_client(transport=serve(PAYLOAD, sha, seen)), URL, tmp_path)
+def test_download_resumes_only_the_missing_pieces(tmp_path: Path) -> None:
+    # An earlier run finished pieces 0, 1 and 5 before stopping.
+    part = tmp_path / "listens.tar.zst.part"
+    part.write_bytes(bytes(len(PAYLOAD)))
+    with part.open("r+b") as f:
+        for i in (0, 1, 5):
+            f.seek(i * SEGMENT)
+            f.write(PAYLOAD[i * SEGMENT : (i + 1) * SEGMENT])
+    (tmp_path / "listens.tar.zst.part.done").write_text("0\n1\n5\n")
+    mirror = Mirror()
+
+    path = fetch(mirror, tmp_path)
+
     assert path.read_bytes() == PAYLOAD
-    assert seen[-1].headers["Range"] == "bytes=1000-"
+    fetched = mirror.data_ranges()
+    assert len(fetched) == 23
+    for i in (0, 1, 5):
+        assert f"bytes={i * SEGMENT}-{(i + 1) * SEGMENT - 1}" not in fetched
+
+
+def test_download_reuses_a_part_file_from_the_single_stream_downloader(tmp_path: Path) -> None:
+    (tmp_path / "listens.tar.zst.part").write_bytes(PAYLOAD[:25_000])  # pieces 0 and 1 whole
+    mirror = Mirror()
+
+    path = fetch(mirror, tmp_path)
+
+    assert path.read_bytes() == PAYLOAD
+    assert len(mirror.data_ranges()) == 24
+
+
+def test_a_failed_piece_is_retried(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(time, "sleep", lambda _s: None)
+    mirror = Mirror()
+    mirror.fail_once = {3 * SEGMENT}
+
+    path = fetch(mirror, tmp_path)
+
+    assert path.read_bytes() == PAYLOAD
+    assert mirror.data_ranges().count(f"bytes={3 * SEGMENT}-{4 * SEGMENT - 1}") == 2
 
 
 def test_download_rejects_a_corrupt_file(tmp_path: Path) -> None:
-    seen: list[httpx.Request] = []
     with pytest.raises(ValueError, match="sha256"):
-        download(make_client(transport=serve(PAYLOAD, "0" * 64, seen)), URL, tmp_path)
+        fetch(Mirror(sha="0" * 64), tmp_path)
     assert list(tmp_path.iterdir()) == []
 
 
 def test_download_without_published_checksum(tmp_path: Path) -> None:
-    seen: list[httpx.Request] = []
-    path = download(make_client(transport=serve(PAYLOAD, None, seen)), URL, tmp_path)
+    assert fetch(Mirror(sha=None), tmp_path).read_bytes() == PAYLOAD
+
+
+def test_server_without_range_support_gets_one_stream(tmp_path: Path) -> None:
+    mirror = Mirror(ranges=False)
+
+    path = fetch(mirror, tmp_path)
+
     assert path.read_bytes() == PAYLOAD
+    assert mirror.data_ranges() == []
+
+
+def test_a_finished_download_is_not_fetched_again(tmp_path: Path) -> None:
+    (tmp_path / "listens.tar.zst").write_bytes(PAYLOAD)
+    mirror = Mirror()
+
+    fetch(mirror, tmp_path)
+
+    assert [r for r in mirror.seen if not r.url.path.endswith(".sha256")] == []
 
 
 def test_rate_limiter_spaces_calls() -> None:

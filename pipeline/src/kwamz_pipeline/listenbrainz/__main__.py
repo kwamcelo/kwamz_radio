@@ -41,13 +41,29 @@ def _user_key() -> bytes:
 
 
 def cmd_download(args: argparse.Namespace) -> None:
+    from time import monotonic
+
     from kwamz_pipeline.listenbrainz.dumps import download, latest_dump_url
     from kwamz_pipeline.net import make_client
 
     with make_client() as client:
         url = args.url or latest_dump_url(client, args.kind)
-        print(f"downloading {url}", file=sys.stderr)
-        print(download(client, url, args.dest))
+        print(f"downloading {url} over {args.connections} connections", file=sys.stderr)
+        started = monotonic()
+
+        def progress(have: int, total: int) -> None:
+            rate = have / max(monotonic() - started, 1e-9) / 1e6
+            print(
+                f"\r{have / 1e9:,.1f} / {total / 1e9:,.1f} GB ({100 * have / total:.1f}%)"
+                f"  {rate:.1f} MB/s this run",
+                end="",
+                file=sys.stderr,
+                flush=True,
+            )
+
+        path = download(client, url, args.dest, connections=args.connections, progress=progress)
+        print(file=sys.stderr)
+        print(path)
 
 
 def cmd_sessions(args: argparse.Namespace) -> None:
@@ -98,6 +114,12 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--kind", choices=["full", "incremental"], default="full")
     p.add_argument("--url", help="exact .tar.zst URL instead of the newest dump")
     p.add_argument("--dest", type=Path, default=Path("data/listenbrainz/dumps"))
+    p.add_argument(
+        "--connections",
+        type=int,
+        default=4,
+        help="parallel range requests (the mirror refuses more than about 6 per address)",
+    )
     p.set_defaults(func=cmd_download)
 
     p = sub.add_parser("sessions", help="filter + sessionise a dump, upload to R2")
