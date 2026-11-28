@@ -134,7 +134,7 @@ def main(argv: list[str] | None = None) -> None:
 
     p = sub.add_parser("artists", help="MusicBrainz tags + similar artists into the DB")
     p.add_argument("counts", type=Path, help="artist_counts.parquet from `sessions`")
-    p.add_argument("--top", type=int, default=5000, help="most-listened artists to fetch")
+    p.add_argument("--top", type=int, default=50_000, help="most-listened artists to fetch")
     p.add_argument("--min-listens", type=int, default=1)
     p.add_argument("--refresh", action="store_true", help="refetch artists already done")
     p.set_defaults(func=cmd_artists)

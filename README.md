@@ -77,12 +77,12 @@ uv run python -m kwamz_pipeline.listenbrainz download            # newest full d
 uv run python -m kwamz_pipeline.listenbrainz sessions data/listenbrainz/dumps/listenbrainz-listens-dump-*-full.tar.zst \
   --start 2023-01-01 --end 2026-01-01      # prints the report
 DATABASE_URL="$SUPABASE_DB_URL" uv run python -m kwamz_pipeline.listenbrainz artists \
-  data/listenbrainz/out/<dump name>/artist_counts.parquet --top 5000
+  data/listenbrainz/out/<dump name>/artist_counts.parquet --top 50000
 ```
 
 - `download --kind incremental` fetches the newest incremental dump instead, and `--url` takes an exact archive. The mirror is slow per connection, so the dump is fetched in 64 MB pieces over 4 parallel connections (`--connections`; the mirror refuses more than about 6 from one address): its speed varies a lot (measured 0.2–14 MB/s over 4–6 connections), so the ~265 GB full dump takes from about 7 hours to a few days. The progress line shows the current rate. Stopping it is safe: rerunning the same command fetches only the missing pieces. The finished file is checked against the published sha256.
 - `sessions --no-upload` skips R2. `--buckets` (default 256) trades memory for file count: each bucket is loaded whole in pass 2.
-- `artists` fetches MusicBrainz tags (most-voted first, into `artists.mb_tags`) and ListenBrainz Labs similar artists (into `similar_artists`) for the most-listened artists. Each API is called at most once a second, so 5,000 artists take 1.5–2 hours. Artists already fetched are skipped, so an interrupted run can just be restarted (`--refresh` refetches everything).
+- `artists` fetches MusicBrainz tags (most-voted first, into `artists.mb_tags`) and ListenBrainz Labs similar artists (into `similar_artists`) for the most-listened artists. Each API is called at most once a second, so the default 50,000 artists take about a day (run it overnight). Artists already fetched are skipped, so an interrupted run can just be restarted (`--refresh` refetches everything).
 
 **What the owner does for the real run** (not automated, nothing downloads in CI):
 - Set `LISTENBRAINZ_USER_HASH_KEY` once (see `.env.example`) and keep it. Changing it changes every `user_hash` and `session_id`.
