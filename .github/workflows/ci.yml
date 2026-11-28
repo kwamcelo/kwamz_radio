@@ -54,6 +54,7 @@ jobs:
             pipeline:
               - *python
               - pipeline/**
+              - supabase/**
             ml:
               - *python
               - ml/**
@@ -100,6 +101,18 @@ jobs:
     needs: changes
     if: needs.changes.outputs.pipeline == 'true'
     runs-on: ubuntu-latest
+    # Artist-ingestion tests write to a throwaway database with every migration applied.
+    services:
+      db:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: kwamz
+          POSTGRES_PASSWORD: kwamz
+          POSTGRES_DB: kwamz_radio
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U kwamz -d kwamz_radio"
+          --health-interval 2s --health-timeout 3s --health-retries 15
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-python
