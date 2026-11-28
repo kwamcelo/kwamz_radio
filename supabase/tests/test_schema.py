@@ -16,6 +16,7 @@ EXPECTED_TABLES = {
     "bans",
     "imports",
     "model_versions",
+    "similar_artists",
 }
 
 
@@ -211,3 +212,61 @@ def test_user_only_sees_and_changes_own_likes_and_bans(
         sql.SQL("select count(*) from {} where user_id = %s").format(t), (user_b,)
     ).fetchone()
     assert count == (1,)
+
+
+# --- similar_artists -------------------------------------------------------
+
+
+def make_artist(conn: psycopg.Connection, name: str = "Artist") -> uuid.UUID:
+    mbid = uuid.uuid4()
+    conn.execute("insert into artists (mbid, name) values (%s, %s)", (mbid, name))
+    return mbid
+
+
+def link_artists(conn: psycopg.Connection, a: uuid.UUID, b: uuid.UUID) -> None:
+    conn.execute(
+        "insert into similar_artists (artist_mbid, similar_artist_mbid, source, score, rank)"
+        " values (%s, %s, 'listenbrainz', 1.5, 0)",
+        (a, b),
+    )
+
+
+def test_artist_cannot_be_similar_to_itself(conn: psycopg.Connection) -> None:
+    a = make_artist(conn)
+    with pytest.raises(errors.CheckViolation):
+        link_artists(conn, a, a)
+
+
+def test_similar_artist_source_is_checked(conn: psycopg.Connection) -> None:
+    a, b = make_artist(conn), make_artist(conn)
+    with pytest.raises(errors.CheckViolation):
+        conn.execute(
+            "insert into similar_artists (artist_mbid, similar_artist_mbid, source, score, rank)"
+            " values (%s, %s, 'spotify', 1, 0)",
+            (a, b),
+        )
+
+
+def test_deleting_an_artist_deletes_its_similarity_links(conn: psycopg.Connection) -> None:
+    a, b, c = make_artist(conn), make_artist(conn), make_artist(conn)
+    link_artists(conn, a, b)
+    link_artists(conn, c, a)
+    conn.execute("delete from artists where mbid = %s", (a,))
+    count = conn.execute(
+        "select count(*) from similar_artists where %s in (artist_mbid, similar_artist_mbid)",
+        (a,),
+    ).fetchone()
+    assert count == (0,)
+
+
+def test_signed_in_user_can_read_but_not_write_similar_artists(conn: psycopg.Connection) -> None:
+    a, b = make_artist(conn), make_artist(conn)
+    link_artists(conn, a, b)
+
+    act_as(conn, make_user(conn))
+    rows = conn.execute(
+        "select similar_artist_mbid from similar_artists where artist_mbid = %s", (a,)
+    ).fetchall()
+    assert rows == [(b,)]
+    with pytest.raises(errors.InsufficientPrivilege):
+        link_artists(conn, b, a)
