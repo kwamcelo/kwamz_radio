@@ -1,0 +1,83 @@
+{
+  "results": {
+    "songs": {
+      "href": "/v1/catalog/ca/search?term=Night+Tapes+Drifting+Signal&types=songs",
+      "data": [
+        {
+          "id": "1460000002",
+          "type": "songs",
+          "href": "/v1/catalog/ca/songs/1460000002",
+          "attributes": {
+            "name": "Drifting Signal",
+            "artistName": "Night Tapes",
+            "albumName": "Low Frequency (Extended)",
+            "isrc": "GBAYE1900999",
+            "durationInMillis": 431000,
+            "genreNames": [
+              "Electronic",
+              "Music"
+            ]
+          }
+        },
+        {
+          "id": "1460000001",
+          "type": "songs",
+          "href": "/v1/catalog/ca/songs/1460000001",
+          "attributes": {
+            "name": "Drifting Signal",
+            "artistName": "Night Tapes",
+            "albumName": "Low Frequency",
+            "isrc": "GBAYE1900123",
+            "durationInMillis": 214500,
+            "genreNames": [
+              "Electronic",
+              "Music"
+            ]
+          }
+        },
+        {
+          "id": "1460000003",
+          "type": "songs",
+          "href": "/v1/catalog/ca/songs/1460000003",
+          "attributes": {
+            "name": "Drifting Signal (Live)",
+            "artistName": "Night Tapes",
+            "albumName": "Live at the Hall",
+            "isrc": "GBAYE2100001",
+            "durationInMillis": 240000,
+            "genreNames": [
+              "Electronic",
+              "Music"
+            ]
+          }
+        },
+        {
+          "id": "1460000004",
+          "type": "songs",
+          "href": "/v1/catalog/ca/songs/1460000004",
+          "attributes": {
+            "name": "Drifting",
+            "artistName": "Someone Else",
+            "albumName": "Other",
+            "isrc": "USAAA1800001",
+            "durationInMillis": 214000,
+            "genreNames": [
+              "Pop",
+              "Music"
+            ]
+          }
+        }
+      ]
+    }
+  },
+  "meta": {
+    "results": {
+      "order": [
+        "songs"
+      ],
+      "rawOrder": [
+        "songs"
+      ]
+    }
+  }
+}

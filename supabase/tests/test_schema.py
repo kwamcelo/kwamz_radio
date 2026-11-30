@@ -16,6 +16,8 @@ EXPECTED_TABLES = {
     "bans",
     "imports",
     "model_versions",
+    "lookup_cache",
+    "unmatched_songs",
     "similar_artists",
 }
 
@@ -212,6 +214,36 @@ def test_user_only_sees_and_changes_own_likes_and_bans(
         sql.SQL("select count(*) from {} where user_id = %s").format(t), (user_b,)
     ).fetchone()
     assert count == (1,)
+
+
+# --- song resolver (C1) ------------------------------------------------------
+
+
+@pytest.mark.parametrize("table", ["lookup_cache", "unmatched_songs"])
+@pytest.mark.parametrize("role", ["anon", "authenticated"])
+def test_resolver_tables_are_service_role_only(
+    conn: psycopg.Connection, table: str, role: str
+) -> None:
+    conn.execute(sql.SQL("set local role {}").format(sql.Identifier(role)))
+    with pytest.raises(errors.InsufficientPrivilege):
+        conn.execute(sql.SQL("select * from {}").format(sql.Identifier(table)))
+
+
+def test_service_role_can_write_resolver_tables(conn: psycopg.Connection) -> None:
+    conn.execute("set local role service_role")
+    conn.execute(
+        "insert into lookup_cache (source, key, found, value)"
+        " values ('apple_isrc', 'ca:X', false, '[]')"
+    )
+    conn.execute(
+        "insert into unmatched_songs (artist, title, reason) values ('A', 'T', 'not_found')"
+    )
+    assert conn.execute("select count(*) from lookup_cache").fetchone() == (1,)
+
+
+def test_unmatched_reason_is_constrained(conn: psycopg.Connection) -> None:
+    with pytest.raises(errors.CheckViolation):
+        conn.execute("insert into unmatched_songs (artist, title, reason) values ('A', 'T', 'meh')")
 
 
 # --- similar_artists -------------------------------------------------------

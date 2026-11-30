@@ -1,0 +1,20 @@
+{
+  "data": [
+    {
+      "id": "1460000001",
+      "type": "songs",
+      "href": "/v1/catalog/ca/songs/1460000001",
+      "attributes": {
+        "name": "Drifting Signal",
+        "artistName": "Night Tapes",
+        "albumName": "Low Frequency",
+        "isrc": "GBAYE1900123",
+        "durationInMillis": 214500,
+        "genreNames": [
+          "Electronic",
+          "Music"
+        ]
+      }
+    }
+  ]
+}
