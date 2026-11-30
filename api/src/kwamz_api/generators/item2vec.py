@@ -31,7 +31,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 from kwamz_api.generators.dummy import DummyGenerator, title_key
 from kwamz_core.embeddings import active_model
 from kwamz_core.radio import RADIO_LENGTH, GeneratorDeps, RadioGenerator, RadioResult, SeedStrategy
-from kwamz_core.songs import Song, SongId
+from kwamz_core.songs import Song, SongId, get_songs
 
 log = logging.getLogger(__name__)
 
@@ -39,6 +39,8 @@ RERANKER_VERSION = "hw1"
 NO_MODEL = "item2vec-none"
 # pgvector caps hnsw.ef_search at 1000.
 MAX_EF_SEARCH = 1000
+# How many more songs than missing to ask the dummy for, so the fill can be spaced out.
+FILL_FACTOR = 3
 # Apple adds "Music" to every song's genres; it says nothing about the song.
 GENERIC_GENRES = frozenset({"music"})
 
@@ -50,8 +52,10 @@ class Item2VecSettings(BaseSettings):
 
     candidates: int = 500
     similarity_weight: float = 1.0
-    # Per artist: (likes - bans) / (likes + bans + 1), in (-1, 1).
+    # Per artist: (likes + library_add_weight x adds - bans) / (same, all positive, + 1).
     affinity_weight: float = 0.2
+    # An "add to Apple Music" counts as this many likes (the design's strongest positive).
+    library_add_weight: float = 2.0
     # Bonus for less-played songs, scaled by how well they fit (see `score`). 0 turns it off.
     discovery_weight: float = 0.1
     # No artist twice within this many consecutive slots.
@@ -101,11 +105,17 @@ def rerank(
     settings: Item2VecSettings,
     n: int,
 ) -> list[SongId]:
-    """Best-scoring first, keeping artists `artist_spacing` slots apart. Other versions of
-    the seed or of a picked song are skipped. When only recently used artists are left,
-    spacing gives way rather than leaving the radio short."""
+    """Best-scoring first, spaced out by artist (see `space_out`)."""
     max_count = max((c.listen_count for c in candidates), default=0)
     ranked = sorted(candidates, key=lambda c: (-score(c, affinity, max_count, settings), str(c.id)))
+    return [c.id for c in space_out(seed, ranked, settings.artist_spacing, n)]
+
+
+def space_out(seed: Song, ranked: Sequence[Candidate], spacing: int, n: int) -> list[Candidate]:
+    """Up to n songs, taking the best-ranked one whose artist isn't among the previous
+    `spacing - 1` picks. Other versions of the seed or of a picked song are skipped. When
+    only recently used artists are left, spacing gives way rather than leaving the radio
+    short."""
     seen_titles = {(title_key(seed.title), artist_key(seed.artist))}
     remaining: list[Candidate] = []
     for c in ranked:
@@ -115,12 +125,12 @@ def rerank(
             remaining.append(c)
 
     picked: list[Candidate] = []
-    recent = max(settings.artist_spacing - 1, 0)
+    recent = max(spacing - 1, 0)
     while remaining and len(picked) < n:
         blocked = {artist_key(p.artist) for p in picked[-recent:]} if recent else set()
         index = next((i for i, c in enumerate(remaining) if artist_key(c.artist) not in blocked), 0)
         picked.append(remaining.pop(index))
-    return [c.id for c in picked]
+    return picked
 
 
 class Item2VecGenerator:
@@ -150,25 +160,50 @@ class Item2VecGenerator:
         exclude: frozenset[SongId] = frozenset(),
     ) -> RadioResult:
         strategy: SeedStrategy | None = None
-        tracks: list[SongId] = []
+        picked: list[Candidate] = []
         with self._pool.connection() as conn:
             self.version = version = self._version(conn)
             found = self._query_vector(conn, seed)
             if found is not None:
                 strategy, vector = found
                 candidates = self._candidates(conn, vector, exclude | {seed.id})
-                tracks = rerank(seed, candidates, self._affinity(conn, user_id), self._settings, n)
+                ranked = rerank(seed, candidates, self._affinity(conn, user_id), self._settings, n)
+                by_id = {c.id: c for c in candidates}
+                picked = [by_id[i] for i in ranked]
+        tracks = [c.id for c in picked]
         if len(tracks) < n:
-            log.info("item2vec found %d of %d songs; filling from the dummy", len(tracks), n)
-            more = self._fill.generate(
-                user_id, seed, n - len(tracks), exclude | {seed.id} | set(tracks)
-            )
-            tracks += more.tracks
+            tracks = self._fill_up(user_id, seed, n, exclude, picked)
         # Nothing in item2vec space to go on: the radio is the dummy's, which starts from
         # the seed's artist.
         return RadioResult(
             tracks=tracks, seed_strategy=strategy or "fallback_artist", model_version=version
         )
+
+    def _fill_up(
+        self,
+        user_id: UUID,
+        seed: Song,
+        n: int,
+        exclude: frozenset[SongId],
+        picked: list[Candidate],
+    ) -> list[SongId]:
+        """The item2vec picks first, then dummy songs, spaced out by artist like the rest.
+
+        The dummy is asked for FILL_FACTOR times the missing songs: it returns the seed
+        artist's songs first, and the extra ones (similar artists, charts) are what lets
+        spacing mix them in instead of ending the radio on a block of one artist."""
+        missing = n - len(picked)
+        log.info("item2vec found %d of %d songs; filling from the dummy", len(picked), n)
+        more = self._fill.generate(
+            user_id, seed, missing * FILL_FACTOR, exclude | {seed.id} | {c.id for c in picked}
+        )
+        with self._pool.connection() as conn:
+            songs = get_songs(conn, more.tracks)
+        extra = [
+            Candidate(s.id, s.title, s.artist, 0.0, 0) for i in more.tracks if (s := songs.get(i))
+        ]
+        spaced = space_out(seed, [*picked, *extra], self._settings.artist_spacing, n)
+        return [c.id for c in spaced]
 
     # --- query vector ----------------------------------------------------------------
 
@@ -273,23 +308,30 @@ class Item2VecGenerator:
         ).fetchall()
         return [Candidate(r[0], r[1], r[2], float(r[3]), r[4]) for r in rows]
 
-    @staticmethod
-    def _affinity(conn: psycopg.Connection, user_id: UUID) -> dict[str, float]:
+    def _affinity(self, conn: psycopg.Connection, user_id: UUID) -> dict[str, float]:
+        """Per artist: (positive - bans) / (positive + bans + 1), in (-1, 1), where
+        positive = likes + `library_add_weight` x songs added to Apple Music."""
         rows = conn.execute(
             "select s.artist, x.kind from ("
             "  select song_id, 'like' as kind from likes where user_id = %s"
             "  union all select song_id, 'ban' from bans where user_id = %s"
+            "  union all select distinct song_id, 'add' from events"
+            "    where user_id = %s and type = 'add_to_library'"
             ") x join songs s on s.id = x.song_id",
-            (user_id, user_id),
+            (user_id, user_id, user_id),
         ).fetchall()
-        likes: dict[str, int] = {}
-        bans: dict[str, int] = {}
+        weights = {"like": 1.0, "add": self._settings.library_add_weight}
+        positive: dict[str, float] = {}
+        bans: dict[str, float] = {}
         for artist, kind in rows:
-            counts = likes if kind == "like" else bans
-            counts[artist_key(artist)] = counts.get(artist_key(artist), 0) + 1
+            key = artist_key(artist)
+            if kind == "ban":
+                bans[key] = bans.get(key, 0) + 1
+            else:
+                positive[key] = positive.get(key, 0) + weights[kind]
         return {
-            a: (likes.get(a, 0) - bans.get(a, 0)) / (likes.get(a, 0) + bans.get(a, 0) + 1)
-            for a in likes.keys() | bans.keys()
+            a: (positive.get(a, 0) - bans.get(a, 0)) / (positive.get(a, 0) + bans.get(a, 0) + 1)
+            for a in positive.keys() | bans.keys()
         }
 
 

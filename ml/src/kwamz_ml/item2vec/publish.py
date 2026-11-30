@@ -14,6 +14,7 @@ import psycopg
 from psycopg.types.json import Jsonb
 
 from kwamz_core.embeddings import EMBEDDING_DIM, to_pgvector
+from kwamz_ml.item2vec.coverage import known_songs
 from kwamz_ml.item2vec.train import TrainedModel
 
 
@@ -50,25 +51,27 @@ def publish(conn: psycopg.Connection, trained: TrainedModel) -> PublishStats:
     if vectors.vector_size != EMBEDDING_DIM:
         raise ValueError(f"model has {vectors.vector_size} dimensions, expected {EMBEDDING_DIM}")
     with conn.transaction():
-        known: set[UUID] = {
-            row[0] for row in conn.execute("select mbid from songs where mbid is not null")
-        }
+        # Includes MBIDs MusicBrainz merged into the one a `songs` row carries.
+        known = known_songs(conn)
         conn.execute(
             "create temp table item2vec_load"
             " (mbid uuid primary key, embedding vector(64), listen_count integer)"
             " on commit drop"
         )
-        written = 0
+        written: set[UUID] = set()
         with conn.cursor().copy(
             "copy item2vec_load (mbid, embedding, listen_count) from stdin"
         ) as copy:
+            # Most frequent first: if an old and a merged MBID both have vectors, the
+            # better-trained one wins.
             for key in vectors.index_to_key:
                 mbid = _mbid(str(key))
-                if mbid is None or mbid not in known:
+                hit = known.get(str(mbid)) if mbid else None
+                if hit is None or hit[0] in written:
                     continue
                 count = int(vectors.get_vecattr(key, "count"))
-                copy.write_row((mbid, to_pgvector(vectors[key]), count))
-                written += 1
+                copy.write_row((hit[0], to_pgvector(vectors[key]), count))
+                written.add(hit[0])
 
         metrics: dict[str, Any] = {"training": trained.meta}
         conn.execute(
@@ -88,4 +91,5 @@ def publish(conn: psycopg.Connection, trained: TrainedModel) -> PublishStats:
             "update model_versions set is_active = false where kind = 'item2vec' and is_active"
         )
         conn.execute("update model_versions set is_active = true where id = %s", (trained.version,))
-    return PublishStats(trained.version, len(vectors), len(known), written)
+    songs_with_mbid = sum(1 for k, (mbid, _) in known.items() if k == str(mbid))
+    return PublishStats(trained.version, len(vectors), songs_with_mbid, len(written))

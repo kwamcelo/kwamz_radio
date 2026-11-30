@@ -309,19 +309,38 @@ def test_fallback_genre_from_apple_genres(
     assert all(t.startswith("A ") for t in titles(pool, result.tracks))
 
 
-def test_no_vector_at_all_fills_from_the_dummy(
+def artists_of(pool: ConnectionPool, tracks: list[SongId]) -> list[str]:
+    with pool.connection() as conn:
+        found = get_songs(conn, tracks)
+    return [found[t].artist for t in tracks]
+
+
+def assert_spaced(artists: list[str], spacing: int = 3) -> None:
+    for i in range(len(artists) - spacing + 1):
+        window = artists[i : i + spacing]
+        assert len(set(window)) == spacing, f"artist repeated within {spacing} slots: {window}"
+
+
+def test_no_vector_at_all_fills_from_the_dummy_spaced_out(
     data: Data, model: str, generator: Item2VecGenerator, pool: ConnectionPool
 ) -> None:
-    for i in range(5):
+    for i in range(10):
         data.song(f"Own {i}", "Seed Artist")  # known songs, none with an embedding
+    for i in range(20):
+        data.song(f"Other {i}", f"Other Artist {i % 5}")
     seed = data.song("Seed", "Seed Artist")
 
     result = generator.generate(uuid.uuid4(), seed)
 
     assert result.seed_strategy == "fallback_artist"
     assert result.model_version == f"{model}+hw1"
-    assert len(result.tracks) == 20
-    assert titles(pool, result.tracks)[:5] == [f"Own {i} {data.tag}" for i in range(5)]
+    assert len(result.tracks) == len(set(result.tracks)) == 20
+    artists = artists_of(pool, result.tracks)
+    # The dummy returns the seed artist's 10 songs first; spaced out, they are mixed in
+    # with other artists' songs instead of forming a block.
+    assert artists[0] == f"Seed Artist {data.tag}"
+    assert artists.count(f"Seed Artist {data.tag}") == 7  # slots 0, 3, 6, ... 18
+    assert_spaced(artists)
 
 
 def test_too_few_neighbours_are_topped_up(
@@ -338,6 +357,30 @@ def test_too_few_neighbours_are_topped_up(
     assert result.seed_strategy == "direct"
     assert len(result.tracks) == len(set(result.tracks)) == 20
     assert set(result.tracks[:3]) == {s.id for s in near_songs}
+    assert_spaced(artists_of(pool, result.tracks))
+
+
+def test_spacing_holds_across_item2vec_picks_and_the_fill(
+    data: Data, model: str, pool: ConnectionPool
+) -> None:
+    """Item2vec's last picks and the dummy's first songs share an artist: the fill is
+    reordered so they don't end up next to each other."""
+    centre = direction(data.rng)
+    for i in range(2):
+        data.song(f"Near {i}", "Seed Artist", near(centre, data.rng))
+    for i in range(10):
+        data.song(f"Own {i}", "Seed Artist")
+    for i in range(20):
+        data.song(f"Other {i}", f"Other Artist {i % 5}")
+    seed = data.song("Seed", "Seed Artist", near(centre, data.rng))
+    gen = Item2VecGenerator(GeneratorDeps(pool=pool, catalog=None), Item2VecSettings(candidates=2))
+
+    result = gen.generate(uuid.uuid4(), seed)
+
+    assert len(result.tracks) == 20
+    picked = titles(pool, result.tracks)
+    assert {picked[0], picked[3]} == {f"Near 0 {data.tag}", f"Near 1 {data.tag}"}
+    assert_spaced(artists_of(pool, result.tracks))
 
 
 # --- the re-ranker against the database: like/ban affinity -----------------------------
@@ -361,6 +404,36 @@ def test_banned_artists_sink_and_liked_artists_rise(
 
     assert f"Song Artist 3 {data.tag}" in artists[:2]
     assert f"Song Artist 7 {data.tag}" not in artists
+
+
+def test_adding_to_apple_music_counts_as_a_stronger_like(
+    data: Data, db: psycopg.Connection, model: str, pool: ConnectionPool
+) -> None:
+    centre = direction(data.rng)
+    songs = data.cluster("Song", centre, 40, artists=10)
+    seed = data.song("Seed", "Seed Artist", near(centre, data.rng))
+    user = data.user()
+    liked = data.song("Liked", "Song Artist 3")
+    added = data.song("Added", "Song Artist 5")
+    db.execute("insert into likes (user_id, song_id) values (%s, %s)", (user, liked.id))
+    for _ in range(2):  # a retried upload: still one song added
+        db.execute(
+            "insert into events (user_id, song_id, type, client_ts)"
+            " values (%s, %s, 'add_to_library', now())",
+            (user, added.id),
+        )
+    by_id = {s.id: s.artist for s in songs}
+
+    def first_two(settings: Item2VecSettings) -> list[str]:
+        gen = Item2VecGenerator(GeneratorDeps(pool=pool, catalog=None), settings)
+        return [by_id[t] for t in gen.generate(user, seed, n=2).tracks]
+
+    # like: 1 / 2 = 0.5; add (2 likes' worth): 2 / 3 = 0.67
+    assert first_two(Item2VecSettings()) == [
+        f"Song Artist 5 {data.tag}",
+        f"Song Artist 3 {data.tag}",
+    ]
+    assert first_two(Item2VecSettings(library_add_weight=0))[0] == f"Song Artist 3 {data.tag}"
 
 
 # --- the re-ranker on its own ----------------------------------------------------------

@@ -1,14 +1,25 @@
-"""CLI: `uv run python -m kwamz_ml.item2vec {train,publish} ...`. See README.md ("item2vec")."""
+"""CLI: `uv run python -m kwamz_ml.item2vec {train,publish,resolve,coverage} ...`.
+
+See README.md ("item2vec").
+"""
 
 import argparse
 import json
 import logging
 import os
 import sys
+from collections.abc import Iterator
 from datetime import UTC, date, datetime, time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
+import psycopg
+
+from kwamz_ml.item2vec.coverage import DEFAULT_BATCH, DEFAULT_TOP
 from kwamz_ml.item2vec.train import TrainParams
+
+if TYPE_CHECKING:
+    from kwamz_core.resolver import SongResolver
 
 DEFAULT_MODELS_DIR = Path("data/models/item2vec")
 
@@ -25,8 +36,6 @@ def _database_url() -> str:
 
 
 def _publish(folder: Path) -> None:
-    import psycopg
-
     from kwamz_ml.item2vec.publish import publish
     from kwamz_ml.item2vec.train import load
 
@@ -63,6 +72,69 @@ def cmd_publish(args: argparse.Namespace) -> None:
     _publish(args.model)
 
 
+def _counts(args: argparse.Namespace) -> tuple[Iterator[tuple[str, int]], str]:
+    """(recording MBID, listens) from a model's vocabulary or B1's recording counts."""
+    from kwamz_ml.item2vec.coverage import counts_from_model, counts_from_parquet
+
+    if args.model is not None:
+        from kwamz_ml.item2vec.train import load
+
+        trained = load(args.model)
+        return counts_from_model(trained.vectors), f"model {trained.version} vocabulary"
+    return counts_from_parquet(args.counts), f"{args.counts.name}"
+
+
+def make_resolver(conn: psycopg.Connection) -> "SongResolver":
+    """C1's resolver with Apple Music from the environment (as the API reads it)."""
+    from kwamz_core.apple import AppleMusicClient, DeveloperTokenProvider
+    from kwamz_core.resolver import SongResolver
+
+    team, key_id = os.environ.get("APPLE_TEAM_ID", ""), os.environ.get("APPLE_MUSICKIT_KEY_ID", "")
+    key_path = os.environ.get("APPLE_MUSICKIT_PRIVATE_KEY_PATH", "")
+    if not (team and key_id and key_path):
+        sys.exit(
+            "APPLE_TEAM_ID, APPLE_MUSICKIT_KEY_ID and APPLE_MUSICKIT_PRIVATE_KEY_PATH are needed"
+        )
+    tokens = DeveloperTokenProvider(team, key_id, Path(key_path).read_text())
+    storefront = os.environ.get("APPLE_MUSIC_STOREFRONT", "ca")
+    return SongResolver(conn, AppleMusicClient(tokens, storefront))
+
+
+def cmd_resolve(args: argparse.Namespace) -> None:
+    from kwamz_ml.item2vec.coverage import coverage, link_apple_only, pending, resolve_pending, top
+
+    def progress(line: str) -> None:
+        print(line, file=sys.stderr, flush=True)
+
+    counts, label = _counts(args)
+    ranked = top(counts, args.top)
+    with psycopg.connect(_database_url(), autocommit=True) as conn:
+        resolver = make_resolver(conn)
+        if not args.no_reverse:
+            link_apple_only(conn, resolver, dict(ranked), args.batch, progress)
+        todo = pending(conn, ranked)
+        progress(f"{len(todo):,} of the top {len(ranked):,} recordings still to resolve")
+        resolve_pending(conn, resolver, todo, args.batch, progress)
+        counts, label = _counts(args)
+        print(coverage(conn, counts, label).summary())
+
+
+def cmd_coverage(args: argparse.Namespace) -> None:
+    from kwamz_ml.item2vec.coverage import coverage
+
+    counts, label = _counts(args)
+    with psycopg.connect(_database_url()) as conn:
+        print(coverage(conn, counts, label).summary())
+
+
+def _source(parser: argparse.ArgumentParser) -> None:
+    group = parser.add_mutually_exclusive_group(required=True)
+    group.add_argument("--model", type=Path, help="model folder: rank by its vocabulary counts")
+    group.add_argument(
+        "--counts", type=Path, help="B1 recording_counts.parquet: rank by listens in the dump"
+    )
+
+
 def main(argv: list[str] | None = None) -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     defaults = TrainParams()
@@ -90,6 +162,21 @@ def main(argv: list[str] | None = None) -> None:
     p = sub.add_parser("publish", help="write a saved model to songs.embedding, make it active")
     p.add_argument("model", type=Path, help="model folder, e.g. data/models/item2vec/<version>")
     p.set_defaults(func=cmd_publish)
+
+    r = sub.add_parser(
+        "resolve", help="put the most-listened recordings into songs (resumable; runs for days)"
+    )
+    _source(r)
+    r.add_argument("--top", type=int, default=DEFAULT_TOP, help=f"default {DEFAULT_TOP:,}")
+    r.add_argument("--batch", type=int, default=DEFAULT_BATCH, help="items per commit")
+    r.add_argument(
+        "--no-reverse", action="store_true", help="skip linking Apple-only songs by ISRC first"
+    )
+    r.set_defaults(func=cmd_resolve)
+
+    c = sub.add_parser("coverage", help="share of recordings / listens with a playable song row")
+    _source(c)
+    c.set_defaults(func=cmd_coverage)
 
     args = parser.parse_args(argv)
     args.func(args)

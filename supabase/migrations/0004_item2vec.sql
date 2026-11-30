@@ -16,3 +16,6 @@ alter table songs add column listen_count integer not null default 0
 
 -- Nearest neighbours by cosine distance (`embedding <=> query`).
 create index songs_embedding_hnsw_idx on songs using hnsw (embedding vector_cosine_ops);
+
+-- No DDL: `lookup_cache.source` also takes 'musicbrainz_isrc' (ISRC -> recording MBIDs,
+-- for linking Apple-only songs), written by kwamz_core.resolver.SongResolver.link_isrc.

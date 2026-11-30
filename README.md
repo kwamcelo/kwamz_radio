@@ -129,10 +129,25 @@ uv run python -m kwamz_ml.item2vec publish data/models/item2vec/<version>   # wr
 - **Model folders** (`vectors.kv` + `meta.json`) are never overwritten, so every version is kept. `train --publish` publishes straight away.
 - **Publish** clears every `songs.embedding`, writes the new vectors (and `songs.listen_count`) for MBIDs that already exist in `songs`, registers the version in `model_versions` and makes it the active `item2vec` model, all in one transaction. It prints the coverage. Publishing an older folder again is a rollback; publishing the current one again fills in songs resolved since.
 
-**The generator** (`kwamz_api.generators.item2vec`): takes the seed's vector, or when it has none, the mean vector of the seed artist's songs → of its similar artists' songs → of the artists sharing the most MusicBrainz tags (Apple genres as backup), and records which in `seed_strategy`. It fetches the ~500 nearest playable songs (pgvector HNSW, needs pgvector 0.8+) minus bans and exclusions, re-ranks them and keeps artists 3 slots apart. If that leaves the radio short, the dummy fills the rest. `model_version` is `<active item2vec model>+hw1`.
+**Coverage** (run it before publishing, or vectors have nowhere to go): a vector only reaches radios when its MBID has a playable `songs` row, and C1 only creates rows for songs someone searched. `resolve` fills `songs` from the most-listened recordings:
+
+```bash
+set -a; . ./.env; set +a                   # DATABASE_URL, APPLE_* (as for the API)
+uv run python -m kwamz_ml.item2vec resolve --counts data/listenbrainz/out/<dump name>/recording_counts.parquet
+uv run python -m kwamz_ml.item2vec coverage --model data/models/item2vec/<version>
+```
+
+- Ranks recordings by `--counts` (B1's `recording_counts.parquet`, available as soon as B1 is done) or `--model` (a trained model's vocabulary counts) and takes the top `--top` (default 200,000).
+- First links Apple-ID-only rows (in-app search, the dummy) to their recording through their ISRC (MusicBrainz ISRC lookup; when several recordings share it, the most-listened one wins). `--no-reverse` skips this.
+- Then resolves each recording with C1's resolver (`SongResolver.resolve_mbid`): MusicBrainz → ISRCs → Apple, else Apple text search on MusicBrainz's artist + title, checked against the length. Not on Apple → an MBID-only row (unplayable, but counted).
+- **Resumable:** MBIDs already in `songs` or answered from `lookup_cache` (misses are retried after 30 days) are skipped, and progress commits every `--batch` (50) recordings. Ctrl-C loses at most one batch; a MusicBrainz/Apple outage stops the run after committing what's done. Rerun the same command to continue.
+- **Runtime:** MusicBrainz allows 1 request/s, plus an Apple lookup per recording: about 1.2–1.5 s each, so roughly 3 days for 200,000. Run it in `tmux` or overnight, several times.
+- Prints progress per batch and, at the end, the coverage: the share of recordings (and of listens) with a playable `songs` row. `coverage` prints it on its own. Publishing afterwards (or again) writes vectors for the newly covered songs, including MBIDs MusicBrainz has merged into another.
+
+**The generator** (`kwamz_api.generators.item2vec`): takes the seed's vector, or when it has none, the mean vector of the seed artist's songs → of its similar artists' songs → of the artists sharing the most MusicBrainz tags (Apple genres as backup), and records which in `seed_strategy`. It fetches the ~500 nearest playable songs (pgvector HNSW, needs pgvector 0.8+) minus bans and exclusions, re-ranks them and keeps artists 3 slots apart. If that leaves the radio short, the dummy fills the rest, spaced out by artist like the item2vec picks (the dummy is asked for 3× the missing songs so its seed-artist songs can be mixed in instead of stacked at the end). `model_version` is `<active item2vec model>+hw1`.
 
 Re-ranker score = `SIMILARITY_WEIGHT × similarity` + `AFFINITY_WEIGHT × artist affinity` + `DISCOVERY_WEIGHT × similarity × novelty`, set with `ITEM2VEC_*` variables (see `.env.example`):
-- **artist affinity** = (likes − bans) / (likes + bans + 1) of the user's likes and bans for that artist;
+- **artist affinity** = (positive − bans) / (positive + bans + 1) for that artist, where positive = likes + `LIBRARY_ADD_WEIGHT` (default 2) × songs the user added to Apple Music;
 - **novelty** = 1 for the least-played candidate down to 0 for the most played (log scale, from `listen_count`). Multiplying by similarity means only songs that fit get the bonus. `ITEM2VEC_DISCOVERY_WEIGHT=0` turns it off; raise it (e.g. 0.2–0.3) to surface more small artists.
 
 ## Checks

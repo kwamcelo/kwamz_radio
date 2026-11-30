@@ -177,7 +177,7 @@ def test_happy_path_resolves_mbid_isrc_and_apple_id(conn: psycopg.Connection) ->
     assert lb.url.params["artist_name"] == "Night Tapes"
     assert lb.url.params["recording_name"] == "Drifting Signal"
     (mb,) = h.web.hits(MB)
-    assert mb.url.params["inc"] == "isrcs"
+    assert mb.url.params["inc"] == "isrcs+artist-credits"
     (isrc,) = h.web.hits(APPLE_ISRC)
     # Both ISRCs from MusicBrainz go to Apple in one request, uppercased.
     assert isrc.url.params["filter[isrc]"] == "GBAYE1900123,USXYZ1900456"
@@ -415,6 +415,173 @@ def test_apple_row_linked_to_another_mbid_is_reused(conn: psycopg.Connection) ->
     assert (result.song.id, result.song.mbid) == (row[0], other_mbid)
     assert result.mbid == MBID
     assert conn.execute("select count(*) from songs where mbid = %s", (MBID,)).fetchone() == (0,)
+
+
+# --- from a recording MBID (item2vec coverage) ----------------------------------------
+
+ISRC = "GBAYE1900123"
+MB_ISRC = f"musicbrainz.org/ws/2/isrc/{ISRC}"
+OTHER_MBID = UUID("0f4f9e7c-3c1e-4b7e-9d0e-2f1a6c2b8d11")
+
+
+def apple_row(conn: psycopg.Connection, isrc: str | None = ISRC) -> Song:
+    (row,) = upsert_apple_songs(
+        conn,
+        [
+            AppleSong(
+                apple_id="1460000001", title="Drifting Signal", artist="Night Tapes", isrc=isrc
+            )
+        ],
+    )
+    return row
+
+
+def test_resolve_mbid_goes_mbid_isrc_apple_without_listenbrainz(
+    conn: psycopg.Connection,
+) -> None:
+    h = make_harness(
+        conn, {MB: fixture("musicbrainz_recording"), APPLE_ISRC: fixture("apple_songs_by_isrc")}
+    )
+
+    result = h.resolver.resolve_mbid(MBID)
+
+    assert result.method == MatchMethod.ISRC
+    assert result.playable
+    assert result.song is not None
+    song = result.song
+    assert (song.mbid, song.apple_id, song.isrc, song.artist_mbid) == (
+        MBID,
+        "1460000001",
+        ISRC,
+        ARTIST_MBID,
+    )
+    assert (song.title, song.artist) == ("Drifting Signal", "Night Tapes")
+    assert h.web.hits(LB) == []
+
+
+def test_resolve_mbid_falls_back_to_apple_search_on_the_musicbrainz_credit(
+    conn: psycopg.Connection,
+) -> None:
+    h = make_harness(
+        conn,
+        {
+            MB: fixture("musicbrainz_recording_no_isrcs"),
+            APPLE_SEARCH: fixture("apple_search_versions"),
+        },
+    )
+
+    result = h.resolver.resolve_mbid(MBID)
+
+    assert result.method == MatchMethod.APPLE_SEARCH
+    assert result.song is not None and result.song.apple_id == "1460000001"
+    (search,) = h.web.hits(APPLE_SEARCH)
+    assert search.url.params["term"] == "Night Tapes Drifting Signal"
+
+
+def test_resolve_mbid_not_on_apple_is_an_mbid_only_song(conn: psycopg.Connection) -> None:
+    h = make_harness(
+        conn,
+        {
+            MB: fixture("musicbrainz_recording"),
+            APPLE_ISRC: fixture("apple_songs_by_isrc_empty"),
+            APPLE_SEARCH: fixture("apple_search_empty"),
+        },
+    )
+
+    result = h.resolver.resolve_mbid(MBID)
+
+    assert result.method == MatchMethod.MBID_ONLY
+    assert not result.playable
+    assert result.song is not None
+    assert (result.song.mbid, result.song.apple_id) == (MBID, None)
+
+
+def test_resolve_mbid_unknown_to_musicbrainz_is_cached_not_stored(
+    conn: psycopg.Connection,
+) -> None:
+    cache = MemoryLookupCache()
+    h = make_harness(conn, {}, cache=cache)  # every route 404s
+
+    result = h.resolver.resolve_mbid(MBID)
+    h.resolver.resolve_mbid(MBID)
+
+    assert (result.song, result.reason) == (None, MissReason.NOT_FOUND)
+    assert len(h.web.hits(MB)) == 1
+    assert cache.entries[("musicbrainz_recording", str(MBID))].found is False
+    assert unmatched_rows(conn) == []
+
+
+def test_resolve_mbid_refetches_recordings_cached_without_an_artist(
+    conn: psycopg.Connection,
+) -> None:
+    cache = MemoryLookupCache()
+    cache.put(
+        "musicbrainz_recording",
+        str(MBID),
+        True,
+        {"mbid": str(MBID), "title": "Drifting Signal", "length_ms": 214000, "isrcs": [ISRC]},
+    )
+    h = make_harness(
+        conn,
+        {MB: fixture("musicbrainz_recording"), APPLE_ISRC: fixture("apple_songs_by_isrc")},
+        cache=cache,
+    )
+
+    result = h.resolver.resolve_mbid(MBID)
+
+    assert result.song is not None and result.song.artist_mbid == ARTIST_MBID
+    assert len(h.web.hits(MB)) == 1
+
+
+def test_link_isrc_gives_an_apple_only_row_its_mbid(conn: psycopg.Connection) -> None:
+    row = apple_row(conn)
+    h = make_harness(conn, {MB_ISRC: fixture("musicbrainz_isrc")})
+
+    linked = h.resolver.link_isrc(row)
+
+    assert linked is not None
+    assert (linked.id, linked.mbid, linked.apple_id) == (row.id, MBID, "1460000001")
+    (request,) = h.web.hits(MB_ISRC)
+    assert request.headers["User-Agent"] == USER_AGENT
+
+
+def test_link_isrc_lets_the_caller_choose_among_duplicates(conn: psycopg.Connection) -> None:
+    row = apple_row(conn)
+    h = make_harness(conn, {MB_ISRC: fixture("musicbrainz_isrc")})
+
+    linked = h.resolver.link_isrc(row, prefer=lambda mbids: mbids[-1])
+
+    assert linked is not None and linked.mbid == OTHER_MBID
+
+
+def test_link_isrc_skips_rows_without_isrc_and_unknown_isrcs(conn: psycopg.Connection) -> None:
+    no_isrc, unknown = upsert_apple_songs(
+        conn,
+        [
+            AppleSong(apple_id="1460000101", title="A", artist="X"),
+            AppleSong(apple_id="1460000102", title="B", artist="X", isrc="USAAA0000001"),
+        ],
+    )
+    cache = MemoryLookupCache()
+    h = make_harness(conn, {}, cache=cache)
+
+    assert h.resolver.link_isrc(no_isrc) is None
+    assert h.resolver.link_isrc(unknown) is None
+    assert h.resolver.link_isrc(unknown) is None
+    assert len(h.web.requests) == 1  # the miss is cached
+    assert cache.entries[("musicbrainz_isrc", "USAAA0000001")].found is False
+
+
+def test_link_isrc_leaves_an_mbid_already_on_another_row(conn: psycopg.Connection) -> None:
+    conn.execute(
+        "insert into songs (mbid, title, artist) values (%s, 'Drifting Signal', 'Night Tapes')",
+        (MBID,),
+    )
+    row = apple_row(conn)
+    h = make_harness(conn, {MB_ISRC: fixture("musicbrainz_isrc")})
+
+    assert h.resolver.link_isrc(row) is None
+    assert conn.execute("select mbid from songs where id = %s", (row.id,)).fetchone() == (None,)
 
 
 # --- HTTP behaviour -------------------------------------------------------------------

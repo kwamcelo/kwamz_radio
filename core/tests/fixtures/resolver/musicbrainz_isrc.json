@@ -1,0 +1,19 @@
+{
+  "isrc": "GBAYE1900123",
+  "recordings": [
+    {
+      "id": "b1a9c0e9-d987-4042-ae91-78d6a3267d69",
+      "title": "Drifting Signal",
+      "length": 214000,
+      "video": false,
+      "disambiguation": ""
+    },
+    {
+      "id": "0f4f9e7c-3c1e-4b7e-9d0e-2f1a6c2b8d11",
+      "title": "Drifting Signal",
+      "length": 214000,
+      "video": false,
+      "disambiguation": "single edit"
+    }
+  ]
+}
