@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Upload listening history · kwamz radio</title>
+    <style>
+      :root {
+        --bg: #fafafa;
+        --fg: #1a1a1a;
+        --muted: #666;
+        --card: #fff;
+        --border: #ddd;
+        --accent: #d6336c;
+        --error: #b00020;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --bg: #121212;
+          --fg: #eee;
+          --muted: #aaa;
+          --card: #1e1e1e;
+          --border: #333;
+          --accent: #f06595;
+          --error: #ff6b81;
+        }
+      }
+      body {
+        margin: 0;
+        background: var(--bg);
+        color: var(--fg);
+        font: 16px/1.5 system-ui, -apple-system, sans-serif;
+      }
+      main {
+        max-width: 40rem;
+        margin: 0 auto;
+        padding: 1.5rem 1rem 4rem;
+      }
+      section {
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-radius: 12px;
+        padding: 1rem 1.25rem;
+        margin: 1rem 0;
+      }
+      h1 { font-size: 1.5rem; }
+      h2 { font-size: 1.1rem; margin-top: 0; }
+      .muted { color: var(--muted); font-size: 0.9rem; }
+      .error { color: var(--error); }
+      button {
+        background: var(--accent);
+        color: #fff;
+        border: 0;
+        border-radius: 8px;
+        padding: 0.6rem 1rem;
+        font: inherit;
+        cursor: pointer;
+      }
+      button.secondary { background: transparent; color: var(--accent); border: 1px solid var(--accent); }
+      button:disabled { opacity: 0.5; cursor: default; }
+      input[type="email"] {
+        font: inherit;
+        padding: 0.5rem;
+        border: 1px solid var(--border);
+        border-radius: 8px;
+        width: 100%;
+        box-sizing: border-box;
+        background: var(--bg);
+        color: var(--fg);
+      }
+      .row { display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; margin: 0.5rem 0; }
+      ul.imports { list-style: none; padding: 0; margin: 0; }
+      ul.imports li { border-top: 1px solid var(--border); padding: 0.6rem 0; }
+      ul.imports li:first-child { border-top: 0; }
+      [hidden] { display: none !important; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Upload your listening history</h1>
+      <p class="muted">
+        Optional. Your Spotify or Apple Music history helps kwamz radio learn which songs
+        go well together.
+      </p>
+
+      <section id="signed-out" hidden>
+        <h2>Sign in</h2>
+        <p class="muted">Use the same account as in the app.</p>
+        <div class="row"><button id="google">Continue with Google</button></div>
+        <form id="email-form">
+          <label for="email">Or get a sign-in link by email</label>
+          <div class="row">
+            <input id="email" type="email" required autocomplete="email" placeholder="you@example.com" />
+            <button type="submit" class="secondary">Send link</button>
+          </div>
+        </form>
+        <p id="auth-message" class="muted" role="status"></p>
+      </section>
+
+      <section id="signed-in" hidden>
+        <div class="row">
+          <span class="muted">Signed in as <span id="who"></span></span>
+          <button id="sign-out" class="secondary">Sign out</button>
+        </div>
+      </section>
+
+      <section id="upload" hidden>
+        <h2>Upload an export</h2>
+        <details>
+          <summary>How do I get my export?</summary>
+          <p>
+            <strong>Spotify:</strong> Account → Privacy settings → request
+            <em>Extended streaming history</em>. Spotify emails a ZIP (it can take up to 30 days).
+          </p>
+          <p>
+            <strong>Apple Music:</strong> privacy.apple.com → Obtain a copy of your data →
+            <em>Apple Media Services information</em>. Apple emails a link to a ZIP.
+          </p>
+          <p class="muted">Upload the ZIP exactly as you downloaded it, one at a time.</p>
+        </details>
+
+        <h3>What you're agreeing to</h3>
+        <ul id="consent-text">
+          <li>
+            We read only your <strong>music plays</strong> from the ZIP: song, artist, album,
+            when you listened, for how long, and whether you skipped. Podcasts, audiobooks,
+            videos and private-session plays are ignored. Nothing else in the ZIP is kept.
+          </li>
+          <li>
+            Your plays are stored under a pseudonymous ID (not your name or email) and used to
+            train the model that picks songs for everyone's radios.
+          </li>
+          <li>
+            The uploaded file is deleted once it has been processed. Your processed plays are
+            kept until you delete your data.
+          </li>
+          <li>
+            This is optional and separate from using the app. You can delete your data at any
+            time; models already trained keep traces of it until the next retrain.
+          </li>
+        </ul>
+        <form id="upload-form">
+          <div class="row">
+            <input id="file" type="file" accept=".zip,application/zip" required />
+          </div>
+          <div class="row">
+            <label><input id="consent" type="checkbox" required /> I agree to the above.</label>
+          </div>
+          <div class="row"><button id="upload-button" type="submit">Upload</button></div>
+          <p id="upload-message" role="status"></p>
+        </form>
+      </section>
+
+      <section id="status" hidden>
+        <h2>Your uploads</h2>
+        <ul id="imports" class="imports"></ul>
+        <p id="no-imports" class="muted">Nothing uploaded yet.</p>
+      </section>
+    </main>
+
+    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.js"></script>
+    <script>
+      const CONFIG = __CONFIG__;
+      const $ = (id) => document.getElementById(id);
+      const client = window.supabase.createClient(CONFIG.supabaseUrl, CONFIG.supabaseKey);
+      let session = null;
+      let pollTimer = null;
+
+      const SOURCE = { spotify: "Spotify", apple: "Apple Music" };
+      const STATUS = {
+        pending: "Waiting to be processed…",
+        processing: "Processing…",
+        done: "Done",
+        failed: "Failed",
+      };
+
+      async function api(path, options = {}) {
+        const response = await fetch(path, {
+          ...options,
+          headers: { ...(options.headers || {}), Authorization: `Bearer ${session.access_token}` },
+        });
+        const body = await response.json().catch(() => ({}));
+        if (!response.ok) {
+          throw new Error(typeof body.detail === "string" ? body.detail : `Error ${response.status}`);
+        }
+        return body;
+      }
+
+      function render(imports) {
+        const list = $("imports");
+        list.replaceChildren();
+        $("no-imports").hidden = imports.length > 0;
+        for (const item of imports) {
+          const li = document.createElement("li");
+          const title = document.createElement("div");
+          const when = new Date(item.created_at).toLocaleString();
+          title.textContent = `${SOURCE[item.source]} · ${when}`;
+          const detail = document.createElement("div");
+          detail.className = item.status === "failed" ? "error" : "muted";
+          let text = STATUS[item.status];
+          if (item.status === "done") text = item.summary;
+          if (item.status === "processing" && item.progress) {
+            text += ` ${item.progress.songs_done.toLocaleString()} of ${item.progress.songs_total.toLocaleString()} songs matched so far.`;
+          }
+          if (item.status === "failed" && item.error) text += `: ${item.error}`;
+          detail.textContent = text;
+          li.append(title, detail);
+          list.append(li);
+        }
+      }
+
+      async function refresh() {
+        clearTimeout(pollTimer);
+        try {
+          const imports = await api("/imports");
+          render(imports);
+          if (imports.some((i) => i.status === "pending" || i.status === "processing")) {
+            pollTimer = setTimeout(refresh, 5000);
+          }
+        } catch (error) {
+          $("upload-message").textContent = error.message;
+        }
+      }
+
+      function show(newSession) {
+        session = newSession;
+        const signedIn = Boolean(session);
+        $("signed-out").hidden = signedIn;
+        for (const id of ["signed-in", "upload", "status"]) $(id).hidden = !signedIn;
+        if (signedIn) {
+          $("who").textContent = session.user.email || "your account";
+          refresh();
+        } else {
+          clearTimeout(pollTimer);
+        }
+      }
+
+      const redirectTo = window.location.origin + window.location.pathname;
+      $("google").addEventListener("click", () =>
+        client.auth.signInWithOAuth({ provider: "google", options: { redirectTo } }),
+      );
+      $("email-form").addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const { error } = await client.auth.signInWithOtp({
+          email: $("email").value,
+          options: { emailRedirectTo: redirectTo, shouldCreateUser: false },
+        });
+        $("auth-message").textContent = error
+          ? error.message
+          : "Check your email for a sign-in link.";
+      });
+      $("sign-out").addEventListener("click", () => client.auth.signOut());
+
+      $("upload-form").addEventListener("submit", async (event) => {
+        event.preventDefault();
+        const file = $("file").files[0];
+        if (!file || !$("consent").checked) return;
+        const form = new FormData();
+        form.append("file", file);
+        form.append("consent", "true");
+        $("upload-button").disabled = true;
+        $("upload-message").className = "muted";
+        $("upload-message").textContent = "Uploading…";
+        try {
+          await api("/imports", { method: "POST", body: form });
+          $("upload-message").textContent = "Uploaded. Processing can take a few hours for big exports; you can close this page.";
+          $("upload-form").reset();
+          refresh();
+        } catch (error) {
+          $("upload-message").className = "error";
+          $("upload-message").textContent = error.message;
+        } finally {
+          $("upload-button").disabled = false;
+        }
+      });
+
+      client.auth.onAuthStateChange((_event, newSession) => show(newSession));
+      client.auth.getSession().then(({ data }) => show(data.session));
+    </script>
+  </body>
+</html>

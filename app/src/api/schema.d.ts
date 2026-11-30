@@ -60,6 +60,50 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/imports": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * List Imports
+         * @description The user's uploads, newest first.
+         */
+        get: operations["list_imports"];
+        put?: never;
+        /**
+         * Create Import
+         * @description Upload a Spotify Extended Streaming History or Apple Media Services ZIP.
+         *
+         *     Only the listening-history files are kept from the ZIP; it is processed in the
+         *     background (poll `GET /imports/{import_id}`).
+         */
+        post: operations["create_import"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/imports/{import_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Import */
+        get: operations["get_import"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/likes/{song_id}": {
         parameters: {
             query?: never;
@@ -162,6 +206,19 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** Body_create_import */
+        Body_create_import: {
+            /**
+             * Consent
+             * @description The uploader agreed to the consent text on the upload page.
+             */
+            consent: boolean;
+            /**
+             * File
+             * @description The export ZIP as downloaded.
+             */
+            file: string;
+        };
         /** CreateRadio */
         CreateRadio: {
             /**
@@ -216,6 +273,64 @@ export interface components {
             /** Detail */
             detail?: components["schemas"]["ValidationError"][];
         };
+        /**
+         * Import
+         * @description One uploaded listening-history export and how far it got.
+         */
+        Import: {
+            /**
+             * Created At
+             * Format: date-time
+             */
+            created_at: string;
+            /**
+             * Error
+             * @description Why it failed, for the uploader.
+             */
+            error: string | null;
+            /** Finished At */
+            finished_at: string | null;
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /**
+             * Matched Rows
+             * @description Plays resolved to a song.
+             */
+            matched_rows: number | null;
+            /**
+             * Playable Rows
+             * @description Plays resolved to a song on Apple Music.
+             */
+            playable_rows: number | null;
+            /** @description Songs resolved so far, while processing. */
+            progress: components["schemas"]["ImportProgress"] | null;
+            source: components["schemas"]["ImportSource"];
+            status: components["schemas"]["ImportStatus"];
+            /**
+             * Summary
+             * @description When done, e.g. "18,432 plays, 87% matched, 74% playable".
+             */
+            summary: string | null;
+            /**
+             * Total Rows
+             * @description Music plays found in the export.
+             */
+            total_rows: number | null;
+        };
+        /** ImportProgress */
+        ImportProgress: {
+            /** Songs Done */
+            songs_done: number;
+            /** Songs Total */
+            songs_total: number;
+        };
+        /** @enum {string} */
+        ImportSource: "spotify" | "apple";
+        /** @enum {string} */
+        ImportStatus: "pending" | "processing" | "done" | "failed";
         /** Me */
         Me: {
             /** Consent At */
@@ -442,6 +557,118 @@ export interface operations {
                     "application/json": {
                         [key: string]: string;
                     };
+                };
+            };
+        };
+    };
+    list_imports: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Import"][];
+                };
+            };
+        };
+    };
+    create_import: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "multipart/form-data": components["schemas"]["Body_create_import"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Import"];
+                };
+            };
+            /** @description No consent, or not a Spotify / Apple export */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Too large */
+            413: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+            /** @description Uploads are not configured */
+            503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    get_import: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                import_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Import"];
+                };
+            };
+            /** @description Not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
                 };
             };
         };

@@ -86,3 +86,30 @@ class Me(BaseModel):
 
 class MeUpdate(BaseModel):
     provider_preference: ProviderPreference
+
+
+type ImportSource = Literal["spotify", "apple"]
+type ImportStatus = Literal["pending", "processing", "done", "failed"]
+
+
+class ImportProgress(BaseModel):
+    songs_done: int
+    songs_total: int
+
+
+class Import(BaseModel):
+    """One uploaded listening-history export and how far it got."""
+
+    id: UUID
+    source: ImportSource
+    status: ImportStatus
+    total_rows: int | None = Field(description="Music plays found in the export.")
+    matched_rows: int | None = Field(description="Plays resolved to a song.")
+    playable_rows: int | None = Field(description="Plays resolved to a song on Apple Music.")
+    summary: str | None = Field(
+        description='When done, e.g. "18,432 plays, 87% matched, 74% playable".'
+    )
+    progress: ImportProgress | None = Field(description="Songs resolved so far, while processing.")
+    error: str | None = Field(description="Why it failed, for the uploader.")
+    created_at: datetime
+    finished_at: datetime | None
