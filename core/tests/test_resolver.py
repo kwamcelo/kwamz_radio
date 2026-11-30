@@ -570,19 +570,23 @@ def test_match_report() -> None:
 
     assert (report.total, report.matched, report.on_apple, report.unmatched) == (20, 18, 15, 2)
     assert report.match_rate == 0.9
+    assert report.playable_rate == 0.75
     assert report.by_method == {
         MatchMethod.ISRC: 10,
         MatchMethod.APPLE_SEARCH: 5,
         MatchMethod.MBID_ONLY: 3,
     }
     assert report.unmatched_by_reason == {MissReason.AMBIGUOUS: 2}
-    assert report.summary() == "20 plays, 90% matched"
+    assert report.summary() == "20 plays, 90% matched, 75% playable"
     assert match_report(results).total == 4
-    assert match_report([]).summary() == "0 plays, 0% matched"
+    assert match_report([]).summary() == "0 plays, 0% matched, 0% playable"
     with pytest.raises(ValueError):
         match_report(results, weights=[1])
 
 
 def test_match_report_formats_large_numbers() -> None:
     results = [Resolution(artist="a", title="1", song=song("1"), method=MatchMethod.ISRC)]
-    assert match_report(results, weights=[18_432]).summary() == "18,432 plays, 100% matched"
+    assert (
+        match_report(results, weights=[18_432]).summary()
+        == "18,432 plays, 100% matched, 100% playable"
+    )

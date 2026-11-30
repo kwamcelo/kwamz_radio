@@ -83,6 +83,35 @@ print(match_report(results).summary())  # "18,432 plays, 87% matched"
 - Every lookup is cached in `lookup_cache` (hits kept, misses retried after 30 days). MusicBrainz is held to 1 request/s; ListenBrainz/MusicBrainz get a generic User-Agent.
 - Existing rows are filled in, never replaced: an Apple-ID-only row from in-app search gains its MBID. See `upsert_resolved_song` for the merge rules.
 - Service outages raise (`MetadataUnavailable`, `AppleMusicUnavailable`) instead of being logged as misses.
+## ListenBrainz ingestion
+
+`kwamz_pipeline.listenbrainz` turns a ListenBrainz listens dump (CC0) into listening sessions for item2vec, and fills `artists` / `similar_artists` for the seed fallbacks. It never extracts the dump: the `.tar.zst` is streamed line by line, and sessionising runs one user bucket at a time, so memory stays bounded.
+
+1. **Filter:** keep listens with a recording MBID (server-side `mbid_mapping` first, client-submitted `additional_info` otherwise) inside a date window, `[--start, --end)`, defaulting to every listen (2002 onwards; earlier timestamps are broken clocks) up to today. B2 can still choose a period from the session timestamps.
+2. **Sessionise per user:** drop exact duplicates (same user, time and recording); a gap of more than 30 min starts a new session; drop sessions with fewer than 3 tracks.
+3. **Write** `data/listenbrainz/out/<dump name>/`:
+   - `sessions/year=YYYY/month=MM/part-NNNN.parquet` with `user_hash, session_id, ts, recording_mbid, artist_mbid`, partitioned by the month each session starts. `user_hash` is a keyed HMAC of the ListenBrainz user, so no user names are written. `session_id` is deterministic.
+   - `recording_counts.parquet`, `artist_counts.parquet` (listens per recording / artist) and `report.json` (listens kept, users, sessions, unique recordings, and what was dropped).
+4. **Upload** that folder to R2 under `listenbrainz/sessions/<dump name>/`, then **delete the dump**. The dump is kept if anything fails, or with `--keep-dump`.
+
+```bash
+set -a; . ./.env; set +a                  # R2_*, LISTENBRAINZ_USER_HASH_KEY, DATABASE_URL
+uv run python -m kwamz_pipeline.listenbrainz download            # newest full dump → data/listenbrainz/dumps/
+uv run python -m kwamz_pipeline.listenbrainz sessions data/listenbrainz/dumps/listenbrainz-listens-dump-*-full.tar.zst \
+  --start 2023-01-01 --end 2026-01-01      # prints the report
+DATABASE_URL="$SUPABASE_DB_URL" uv run python -m kwamz_pipeline.listenbrainz artists \
+  data/listenbrainz/out/<dump name>/artist_counts.parquet --top 50000
+```
+
+- `download --kind incremental` fetches the newest incremental dump instead, and `--url` takes an exact archive. The mirror is slow per connection, so the dump is fetched in 64 MB pieces over 4 parallel connections (`--connections`; the mirror refuses more than about 6 from one address): its speed varies a lot (measured 0.2–14 MB/s over 4–6 connections), so the ~265 GB full dump takes from about 7 hours to a few days. The progress line shows the current rate. Stopping it is safe: rerunning the same command fetches only the missing pieces. The finished file is checked against the published sha256.
+- `sessions --no-upload` skips R2. `--buckets` (default 256) trades memory for file count: each bucket is loaded whole in pass 2.
+- `artists` fetches MusicBrainz tags (most-voted first, into `artists.mb_tags`) and ListenBrainz Labs similar artists (into `similar_artists`) for the most-listened artists. Each API is called at most once a second, so the default 50,000 artists take about a day (run it overnight). Artists already fetched are skipped, so an interrupted run can just be restarted (`--refresh` refetches everything).
+
+**What the owner does for the real run** (not automated, nothing downloads in CI):
+- Set `LISTENBRAINZ_USER_HASH_KEY` once (see `.env.example`) and keep it. Changing it changes every `user_hash` and `session_id`.
+- Create the R2 bucket (`R2_BUCKET`) and an API token with write access to it.
+- Free disk: the full listens dump is about 265 GB, plus a few GB of temporary spill files and output.
+- Record the output size from `report.json` (`output_bytes`) in the B1 PR.
 
 ## Checks
 

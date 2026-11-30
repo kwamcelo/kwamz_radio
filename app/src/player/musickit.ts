@@ -47,6 +47,14 @@ export class MusicKitPlayer implements Player {
     return loaded;
   }
 
+  async append(songs: Song[]): Promise<Song[]> {
+    const playable = songs.filter((s) => s.apple_id);
+    const queued = new Set(await this.kit.appendToQueue(playable.map((s) => s.apple_id as string)));
+    const added = playable.filter((s) => queued.has(s.apple_id as string));
+    for (const s of added) this.songIds.set(s.apple_id as string, s.id);
+    return added;
+  }
+
   play = () => this.kit.play();
   pause = () => this.kit.pause();
   seek = (positionMs: number) => this.kit.seek(positionMs);

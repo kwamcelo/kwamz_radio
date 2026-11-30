@@ -18,6 +18,7 @@ EXPECTED_TABLES = {
     "model_versions",
     "lookup_cache",
     "unmatched_songs",
+    "similar_artists",
 }
 
 
@@ -243,3 +244,61 @@ def test_service_role_can_write_resolver_tables(conn: psycopg.Connection) -> Non
 def test_unmatched_reason_is_constrained(conn: psycopg.Connection) -> None:
     with pytest.raises(errors.CheckViolation):
         conn.execute("insert into unmatched_songs (artist, title, reason) values ('A', 'T', 'meh')")
+
+
+# --- similar_artists -------------------------------------------------------
+
+
+def make_artist(conn: psycopg.Connection, name: str = "Artist") -> uuid.UUID:
+    mbid = uuid.uuid4()
+    conn.execute("insert into artists (mbid, name) values (%s, %s)", (mbid, name))
+    return mbid
+
+
+def link_artists(conn: psycopg.Connection, a: uuid.UUID, b: uuid.UUID) -> None:
+    conn.execute(
+        "insert into similar_artists (artist_mbid, similar_artist_mbid, source, score, rank)"
+        " values (%s, %s, 'listenbrainz', 1.5, 0)",
+        (a, b),
+    )
+
+
+def test_artist_cannot_be_similar_to_itself(conn: psycopg.Connection) -> None:
+    a = make_artist(conn)
+    with pytest.raises(errors.CheckViolation):
+        link_artists(conn, a, a)
+
+
+def test_similar_artist_source_is_checked(conn: psycopg.Connection) -> None:
+    a, b = make_artist(conn), make_artist(conn)
+    with pytest.raises(errors.CheckViolation):
+        conn.execute(
+            "insert into similar_artists (artist_mbid, similar_artist_mbid, source, score, rank)"
+            " values (%s, %s, 'spotify', 1, 0)",
+            (a, b),
+        )
+
+
+def test_deleting_an_artist_deletes_its_similarity_links(conn: psycopg.Connection) -> None:
+    a, b, c = make_artist(conn), make_artist(conn), make_artist(conn)
+    link_artists(conn, a, b)
+    link_artists(conn, c, a)
+    conn.execute("delete from artists where mbid = %s", (a,))
+    count = conn.execute(
+        "select count(*) from similar_artists where %s in (artist_mbid, similar_artist_mbid)",
+        (a,),
+    ).fetchone()
+    assert count == (0,)
+
+
+def test_signed_in_user_can_read_but_not_write_similar_artists(conn: psycopg.Connection) -> None:
+    a, b = make_artist(conn), make_artist(conn)
+    link_artists(conn, a, b)
+
+    act_as(conn, make_user(conn))
+    rows = conn.execute(
+        "select similar_artist_mbid from similar_artists where artist_mbid = %s", (a,)
+    ).fetchall()
+    assert rows == [(b,)]
+    with pytest.raises(errors.InsufficientPrivilege):
+        link_artists(conn, b, a)

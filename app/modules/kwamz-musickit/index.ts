@@ -16,6 +16,8 @@ declare class KwamzMusicKitModule extends NativeModule<Events> {
   canPlayCatalogContent(): Promise<boolean>;
   /** Resolves to the ids that were queued; songs missing from the storefront are dropped. */
   setQueue(appleIds: string[], startIndex: number): Promise<string[]>;
+  /** Adds songs to the end of the current queue; resolves to the ids that were queued. */
+  appendToQueue(appleIds: string[]): Promise<string[]>;
   play(): Promise<void>;
   pause(): Promise<void>;
   skipToNext(): Promise<void>;

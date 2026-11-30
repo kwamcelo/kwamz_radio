@@ -520,9 +520,17 @@ class MatchReport(BaseModel):
     def match_rate(self) -> float:
         return self.matched / self.total if self.total else 0.0
 
+    @property
+    def playable_rate(self) -> float:
+        """Share that can be played in the app (matched with an apple_id)."""
+        return self.on_apple / self.total if self.total else 0.0
+
     def summary(self, noun: str = "plays") -> str:
-        """E.g. "18,432 plays, 87% matched"."""
-        return f"{self.total:,} {noun}, {round(100 * self.match_rate)}% matched"
+        """E.g. "18,432 plays, 87% matched, 74% playable"."""
+        return (
+            f"{self.total:,} {noun}, {round(100 * self.match_rate)}% matched, "
+            f"{round(100 * self.playable_rate)}% playable"
+        )
 
 
 def match_report(
