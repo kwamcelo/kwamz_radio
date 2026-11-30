@@ -113,6 +113,28 @@ DATABASE_URL="$SUPABASE_DB_URL" uv run python -m kwamz_pipeline.listenbrainz art
 - Free disk: the full listens dump is about 265 GB, plus a few GB of temporary spill files and output.
 - Record the output size from `report.json` (`output_bytes`) in the B1 PR.
 
+## item2vec
+
+`kwamz_ml.item2vec` learns a 64-d vector per recording MBID from listening sessions (gensim Word2Vec, skip-gram: songs played in the same session end up close together), and `RADIO_GENERATOR=item2vec` builds radios from it. The dummy generator stays the default.
+
+```bash
+set -a; . ./.env; set +a
+uv run python -m kwamz_ml.item2vec train data/listenbrainz/out/<dump name> \
+  --start 2023-01-01 --end 2026-01-01          # saves data/models/item2vec/item2vec-<today>/
+uv run python -m kwamz_ml.item2vec publish data/models/item2vec/<version>   # writes to DATABASE_URL
+```
+
+- **Training input:** one or more B1 output folders (or their `sessions/` folders); anything written with the same columns and layout (e.g. imported exports) can be added as another argument. Files are read one at a time and re-read every epoch, so memory is the model plus one file. `--start/--end` keep sessions that *start* in that period (whole month partitions outside it are skipped).
+- **`--min-count`** (default 2): songs heard fewer times get no vector and can never be recommended. It is low on purpose so small artists' songs make it in. On the full dump the vocabulary can get large (roughly 1 KB of RAM per song); `--max-vocab N` caps it by raising the effective min-count instead of running out of memory. Other knobs: `--window`, `--epochs`, `--negative`, `--sample`, `--ns-exponent`, `--workers`, `--seed`.
+- **Model folders** (`vectors.kv` + `meta.json`) are never overwritten, so every version is kept. `train --publish` publishes straight away.
+- **Publish** clears every `songs.embedding`, writes the new vectors (and `songs.listen_count`) for MBIDs that already exist in `songs`, registers the version in `model_versions` and makes it the active `item2vec` model, all in one transaction. It prints the coverage. Publishing an older folder again is a rollback; publishing the current one again fills in songs resolved since.
+
+**The generator** (`kwamz_api.generators.item2vec`): takes the seed's vector, or when it has none, the mean vector of the seed artist's songs → of its similar artists' songs → of the artists sharing the most MusicBrainz tags (Apple genres as backup), and records which in `seed_strategy`. It fetches the ~500 nearest playable songs (pgvector HNSW, needs pgvector 0.8+) minus bans and exclusions, re-ranks them and keeps artists 3 slots apart. If that leaves the radio short, the dummy fills the rest. `model_version` is `<active item2vec model>+hw1`.
+
+Re-ranker score = `SIMILARITY_WEIGHT × similarity` + `AFFINITY_WEIGHT × artist affinity` + `DISCOVERY_WEIGHT × similarity × novelty`, set with `ITEM2VEC_*` variables (see `.env.example`):
+- **artist affinity** = (likes − bans) / (likes + bans + 1) of the user's likes and bans for that artist;
+- **novelty** = 1 for the least-played candidate down to 0 for the most played (log scale, from `listen_count`). Multiplying by similarity means only songs that fit get the bonus. `ITEM2VEC_DISCOVERY_WEIGHT=0` turns it off; raise it (e.g. 0.2–0.3) to surface more small artists.
+
 ## Checks
 
 ```bash

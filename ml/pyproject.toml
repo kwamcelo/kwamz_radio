@@ -3,7 +3,12 @@ name = "kwamz-radio-ml"
 version = "0.1.0"
 description = "Model training and evaluation."
 requires-python = ">=3.12"
-dependencies = ["kwamz-radio-core"]
+dependencies = [
+    "gensim>=4.4.0",
+    "kwamz-radio-core",
+    "numpy>=2.5.5",
+    "pyarrow>=26.0.1",
+]
 
 [build-system]
 requires = ["hatchling"]

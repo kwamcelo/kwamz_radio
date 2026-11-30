@@ -36,7 +36,7 @@ def _artists(credit: str) -> set[str]:
     return {a.casefold() for a in _ARTIST_SPLIT.split(credit) if a.strip()}
 
 
-def _title_key(title: str) -> str:
+def title_key(title: str) -> str:
     """Treats "Song", "Song (Remastered)" and "Song - Single Version" as the same song."""
     return re.split(r"\s+[-(\[]", title.casefold(), maxsplit=1)[0].strip()
 
@@ -156,7 +156,7 @@ class _Picker:
     def __init__(self, seed: Song, n: int, exclude: frozenset[SongId]) -> None:
         self._n = n
         self._skip_ids = set(exclude) | {seed.id}
-        self._skip_titles = {(_title_key(seed.title), seed.artist.casefold())}
+        self._skip_titles = {(title_key(seed.title), seed.artist.casefold())}
         self.tracks: list[SongId] = []
 
     @property
@@ -167,7 +167,7 @@ class _Picker:
         for song in songs:
             if self.full:
                 return
-            key = (_title_key(song.title), song.artist.casefold())
+            key = (title_key(song.title), song.artist.casefold())
             if song.id in self._skip_ids or key in self._skip_titles:
                 continue
             self._skip_ids.add(song.id)
