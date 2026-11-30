@@ -302,3 +302,49 @@ def test_signed_in_user_can_read_but_not_write_similar_artists(conn: psycopg.Con
     assert rows == [(b,)]
     with pytest.raises(errors.InsufficientPrivilege):
         link_artists(conn, b, a)
+
+
+# --- imports (0005) --------------------------------------------------------
+
+
+def make_import(conn: psycopg.Connection, user_id: uuid.UUID) -> uuid.UUID:
+    row = conn.execute(
+        "insert into imports (user_id, source, consent_at) values (%s, 'spotify', now())"
+        " returning id",
+        (user_id,),
+    ).fetchone()
+    assert row is not None
+    return row[0]
+
+
+def test_import_progress_columns_and_updated_at(conn: psycopg.Connection) -> None:
+    import_id = make_import(conn, make_user(conn))
+    row = conn.execute(
+        "select status, stats, error, playable_rows, plays_r2_key, finished_at, now()"
+        " from imports where id = %s",
+        (import_id,),
+    ).fetchone()
+    assert row is not None
+    assert row[:6] == ("pending", {}, None, None, None, None)
+    # The trigger sets updated_at on every update, whatever the update says.
+    updated = conn.execute(
+        "update imports set status = 'done', updated_at = '2000-01-01' where id = %s"
+        " returning updated_at",
+        (import_id,),
+    ).fetchone()
+    assert updated is not None and updated[0] == row[6]
+
+
+def test_import_row_counts_cannot_be_negative(conn: psycopg.Connection) -> None:
+    import_id = make_import(conn, make_user(conn))
+    with pytest.raises(errors.CheckViolation):
+        conn.execute("update imports set playable_rows = -1 where id = %s", (import_id,))
+
+
+def test_user_only_sees_own_imports(conn: psycopg.Connection) -> None:
+    mine, theirs = make_user(conn), make_user(conn)
+    own = make_import(conn, mine)
+    make_import(conn, theirs)
+    act_as(conn, mine)
+    rows = conn.execute("select id, stats from imports").fetchall()
+    assert [r[0] for r in rows] == [own]

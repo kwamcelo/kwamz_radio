@@ -58,16 +58,6 @@
       }
       button.secondary { background: transparent; color: var(--accent); border: 1px solid var(--accent); }
       button:disabled { opacity: 0.5; cursor: default; }
-      input[type="email"] {
-        font: inherit;
-        padding: 0.5rem;
-        border: 1px solid var(--border);
-        border-radius: 8px;
-        width: 100%;
-        box-sizing: border-box;
-        background: var(--bg);
-        color: var(--fg);
-      }
       .row { display: flex; gap: 0.5rem; flex-wrap: wrap; align-items: center; margin: 0.5rem 0; }
       ul.imports { list-style: none; padding: 0; margin: 0; }
       ul.imports li { border-top: 1px solid var(--border); padding: 0.6rem 0; }
@@ -86,15 +76,11 @@
       <section id="signed-out" hidden>
         <h2>Sign in</h2>
         <p class="muted">Use the same account as in the app.</p>
-        <div class="row"><button id="google">Continue with Google</button></div>
-        <form id="email-form">
-          <label for="email">Or get a sign-in link by email</label>
-          <div class="row">
-            <input id="email" type="email" required autocomplete="email" placeholder="you@example.com" />
-            <button type="submit" class="secondary">Send link</button>
-          </div>
-        </form>
-        <p id="auth-message" class="muted" role="status"></p>
+        <div class="row">
+          <button id="apple">Sign in with Apple</button>
+          <button id="google">Continue with Google</button>
+        </div>
+        <p id="auth-message" class="error" role="status"></p>
       </section>
 
       <section id="signed-in" hidden>
@@ -236,19 +222,13 @@
       }
 
       const redirectTo = window.location.origin + window.location.pathname;
-      $("google").addEventListener("click", () =>
-        client.auth.signInWithOAuth({ provider: "google", options: { redirectTo } }),
-      );
-      $("email-form").addEventListener("submit", async (event) => {
-        event.preventDefault();
-        const { error } = await client.auth.signInWithOtp({
-          email: $("email").value,
-          options: { emailRedirectTo: redirectTo, shouldCreateUser: false },
+      // Same providers as the app, so a friend lands on the same Supabase user.
+      for (const provider of ["apple", "google"]) {
+        $(provider).addEventListener("click", async () => {
+          const { error } = await client.auth.signInWithOAuth({ provider, options: { redirectTo } });
+          if (error) $("auth-message").textContent = error.message;
         });
-        $("auth-message").textContent = error
-          ? error.message
-          : "Check your email for a sign-in link.";
-      });
+      }
       $("sign-out").addEventListener("click", () => client.auth.signOut());
 
       $("upload-form").addEventListener("submit", async (event) => {

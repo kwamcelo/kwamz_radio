@@ -1,8 +1,11 @@
-"""CLI: `uv run python -m kwamz_pipeline.imports {run,retry} ...`.
+"""CLI: `uv run python -m kwamz_pipeline.imports {run,retry,expire-uploads} ...`.
 
 `run` imports an export straight from disk (the owner's own exports): a ZIP as
 downloaded, an unzipped folder, or a single history file. One `imports` row is created
 per source found, so the result also shows on the web status page.
+
+`expire-uploads` puts the 30-day expiry rule on `exports/uploads/` in the R2 bucket
+(idempotent; plays and sessions are not affected).
 
 See README.md ("Export imports").
 """
@@ -20,7 +23,7 @@ import psycopg
 
 from kwamz_core.resolver import MatchReport
 from kwamz_pipeline.imports.archive import ExportError, find_export_files
-from kwamz_pipeline.imports.job import Resolver, run_import
+from kwamz_pipeline.imports.job import UPLOAD_EXPIRY_DAYS, Resolver, expire_uploads, run_import
 from kwamz_pipeline.imports.plays import Source
 from kwamz_pipeline.r2 import DirStore, ObjectStore, R2Uploader
 
@@ -135,8 +138,17 @@ def main(argv: list[str] | None = None, resolver: Resolver | None = None) -> Non
     store_args(p)
     p.set_defaults(func=cmd_retry)
 
+    p = sub.add_parser("expire-uploads", help="make R2 delete uploads after N days")
+    p.add_argument("--days", type=int, default=UPLOAD_EXPIRY_DAYS)
+    p.set_defaults(func=None)
+
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
     args = parser.parse_args(argv)
+    if args.func is None:
+        changed = expire_uploads(R2Uploader.from_env(), args.days)
+        state = "set" if changed else "already set"
+        print(f"lifecycle rule {state}: exports/uploads/ expires after {args.days} days")
+        return
     with psycopg.connect(_env("DATABASE_URL")) as conn:
         args.func(args, conn, resolver or _resolver(conn))
 

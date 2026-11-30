@@ -256,3 +256,22 @@ def test_unexpected_errors_are_recorded_generically(
     error = imports_row(conn, import_id)["error"]
     assert "internal detail" not in error
     assert "Something went wrong" in error
+
+
+def test_retry_after_the_upload_expired(
+    conn: psycopg.Connection, user_id: uuid.UUID, tmp_path: Path
+) -> None:
+    import_id = new_import(conn, user_id, "spotify")
+    conn.execute("update imports set r2_key = %s where id = %s", (upload_key(import_id), import_id))
+    conn.commit()  # but nothing is in the store any more
+    status = run_import(
+        conn,
+        import_id,
+        None,
+        resolver=FakeResolver(),
+        user_key=USER_KEY,
+        store=DirStore(tmp_path / "store"),
+        workdir=tmp_path / "work",
+    )
+    assert status == "failed"
+    assert "no longer available" in imports_row(conn, import_id)["error"]

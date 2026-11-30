@@ -189,6 +189,9 @@ def test_upload_page(make_client: Callable[..., TestClient]) -> None:
     assert response.headers["content-type"].startswith("text/html")
     page = response.text
     assert "I agree" in page
+    # Same sign-in options as the app; no email links.
+    assert 'for (const provider of ["apple", "google"])' in page
+    assert "signInWithOtp" not in page
     assert "__CONFIG__" not in page
     config = page.split("const CONFIG = ", 1)[1].split(";\n", 1)[0]
     assert "</script>" not in config

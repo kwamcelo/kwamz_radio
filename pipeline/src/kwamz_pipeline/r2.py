@@ -75,6 +75,35 @@ class R2Uploader:
             batch = [{"Key": key} for key in keys[start : start + 1000]]
             self._client.delete_objects(Bucket=self._bucket, Delete={"Objects": batch})
 
+    def ensure_expiry(self, rule_id: str, prefix: str, days: int) -> bool:
+        """Make objects under `prefix` expire `days` after upload (a bucket lifecycle rule).
+
+        Idempotent: the rule `rule_id` is added or replaced; every other rule in the
+        bucket is kept as it is. Returns whether the bucket's rules changed.
+        """
+        from botocore.exceptions import ClientError
+
+        try:
+            current = self._client.get_bucket_lifecycle_configuration(Bucket=self._bucket)
+            rules: list[dict[str, Any]] = current.get("Rules", [])
+        except ClientError as exc:
+            if exc.response.get("Error", {}).get("Code") != "NoSuchLifecycleConfiguration":
+                raise
+            rules = []
+        rule = {
+            "ID": rule_id,
+            "Status": "Enabled",
+            "Filter": {"Prefix": prefix},
+            "Expiration": {"Days": days},
+        }
+        others = [r for r in rules if r.get("ID") != rule_id]
+        if rule in rules:
+            return False
+        self._client.put_bucket_lifecycle_configuration(
+            Bucket=self._bucket, LifecycleConfiguration={"Rules": [*others, rule]}
+        )
+        return True
+
 
 class DirStore:
     """An ObjectStore in a local folder: for tests and for imports without R2."""

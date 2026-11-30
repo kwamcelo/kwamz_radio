@@ -4,7 +4,8 @@ user's other imports → sessionise (B1 rules) → R2.
 Object layout (in R2, or a `DirStore`), `<user_hash>` being B1's keyed user hash:
 
     exports/uploads/<import id>.zip                  the uploaded history files (web only),
-                                                     deleted once the import succeeds
+                                                     deleted once the import succeeds, or
+                                                     by R2 30 days after upload
     exports/plays/<user_hash>/<import id>.parquet    every music play of one import, with
                                                      its resolved song (PLAYS_SCHEMA)
     exports/sessions/<user_hash>/                    the user's sessions, rebuilt from all
@@ -43,6 +44,10 @@ from kwamz_pipeline.r2 import ObjectStore, upload_tree
 log = logging.getLogger(__name__)
 
 UPLOADS_PREFIX = "exports/uploads"
+# Uploads are deleted as soon as they are processed; ones that failed (kept for a retry)
+# are deleted by an R2 lifecycle rule this many days after upload (`expire_uploads`).
+UPLOAD_EXPIRY_DAYS = 30
+UPLOAD_EXPIRY_RULE = "expire-export-uploads"
 PLAYS_PREFIX = "exports/plays"
 SESSIONS_PREFIX = "exports/sessions"
 
@@ -296,6 +301,19 @@ def process_export(
     return ImportOutcome(report, plays_key, stats)
 
 
+class LifecycleBucket(Protocol):
+    def ensure_expiry(self, rule_id: str, prefix: str, days: int) -> bool: ...
+
+
+def expire_uploads(bucket: LifecycleBucket, days: int = UPLOAD_EXPIRY_DAYS) -> bool:
+    """Idempotently make the bucket delete uploads `days` after they were uploaded.
+
+    The rule only matches keys under `exports/uploads/` (the trailing slash matters), so
+    plays and sessions are never expired. Returns whether the bucket's rules changed.
+    """
+    return bucket.ensure_expiry(UPLOAD_EXPIRY_RULE, f"{UPLOADS_PREFIX}/", days)
+
+
 def upload_key(import_id: UUID) -> str:
     return f"{UPLOADS_PREFIX}/{import_id}.zip"
 
@@ -343,6 +361,8 @@ def run_import(
             if r2_key is None:
                 raise ExportError("The upload is no longer available; please upload it again.")
             archive = workdir / "upload.zip"
+            if r2_key not in store.list_keys(r2_key):  # e.g. expired after 30 days
+                raise ExportError("The upload is no longer available; please upload it again.")
             store.download(r2_key, archive)
         found = find_export_files(archive)
         others = [
