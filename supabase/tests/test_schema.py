@@ -138,6 +138,28 @@ def test_only_one_active_model_per_kind(conn: psycopg.Connection) -> None:
         )
 
 
+def test_song_embeddings_have_a_fixed_dimension_and_an_index(conn: psycopg.Connection) -> None:
+    row = conn.execute(
+        "select format_type(atttypid, atttypmod) from pg_attribute"
+        " where attrelid = 'songs'::regclass and attname = 'embedding'"
+    ).fetchone()
+    assert row == ("vector(64)",)
+    index = conn.execute(
+        "select indexdef from pg_indexes where indexname = 'songs_embedding_hnsw_idx'"
+    ).fetchone()
+    assert index is not None and "hnsw" in index[0] and "vector_cosine_ops" in index[0]
+    with pytest.raises(errors.DataException):
+        conn.execute("insert into songs (title, artist, embedding) values ('S', 'A', '[1,2]')")
+
+
+def test_listen_count_defaults_to_zero_and_is_never_negative(conn: psycopg.Connection) -> None:
+    song = make_song(conn)
+    row = conn.execute("select listen_count from songs where id = %s", (song,)).fetchone()
+    assert row == (0,)
+    with pytest.raises(errors.CheckViolation):
+        conn.execute("update songs set listen_count = -1 where id = %s", (song,))
+
+
 # --- RLS -------------------------------------------------------------------
 
 

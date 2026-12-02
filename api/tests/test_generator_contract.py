@@ -244,4 +244,4 @@ def test_load_generator_from_config(pool: ConnectionPool) -> None:
     assert isinstance(load_generator("kwamz_api.generators.dummy:build", deps), DummyGenerator)
     assert load_generator("", deps) is None
     with pytest.raises(ValueError, match="RADIO_GENERATOR"):
-        load_generator("item2vec", deps)
+        load_generator("no-such-generator", deps)

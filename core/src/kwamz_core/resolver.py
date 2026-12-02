@@ -13,6 +13,10 @@ Outcomes, in `Resolution.method`:
   * `mbid_only`    MBID known, nothing on Apple. Usable for training, not for playback.
   * no song        nothing found: logged in `unmatched_songs` with a reason.
 
+`resolve_mbid` runs the same chain from a recording MBID (steps 2–4; ListenBrainz
+recordings for item2vec), and `link_isrc` goes the other way for Apple-ID-only rows:
+ISRC → MusicBrainz recording MBID.
+
 Every external lookup goes through a `LookupCache` (hits forever, misses for
 `negative_ttl`). The resolver writes on the caller's connection and never commits.
 No Spotify API is used anywhere.
@@ -87,6 +91,19 @@ class Resolution(BaseModel):
         return self.song is not None
 
 
+class MbidResolution(BaseModel):
+    """Result of `resolve_mbid`. `song` is None when MusicBrainz doesn't know the MBID."""
+
+    mbid: UUID
+    song: Song | None = None
+    method: MatchMethod | None = None
+    reason: MissReason | None = None
+
+    @property
+    def playable(self) -> bool:
+        return self.song is not None and self.song.apple_id is not None
+
+
 # --- cache -------------------------------------------------------------------
 
 
@@ -141,6 +158,7 @@ class MemoryLookupCache:
 
 _MATCH = TypeAdapter(RecordingMatch | None)
 _RECORDING = TypeAdapter(Recording | None)
+_UUIDS = TypeAdapter(list[UUID])
 _APPLE_SONGS = TypeAdapter(list[AppleSong])
 
 
@@ -427,6 +445,80 @@ class SongResolver:
         )
         return result
 
+    def resolve_mbid(self, mbid: UUID) -> MbidResolution:
+        """Resolve a recording MBID (MusicBrainz → ISRCs → Apple, else Apple text search
+        on its artist + title, checked against its length) and upsert it into `songs`.
+
+        Same outcomes and merge rules as `resolve`; a song not on Apple becomes an
+        `mbid_only` row. An MBID MusicBrainz doesn't know only caches the miss. Raises
+        `MetadataUnavailable` / `AppleMusicUnavailable` when a service is down.
+        """
+        recording = self._recording(mbid, need_artist=True)
+        result = MbidResolution(mbid=mbid)
+        if recording is None or not recording.artist_credit_name:
+            result.reason = MissReason.NOT_FOUND
+            return result
+        artist = recording.artist_credit_name
+
+        apple: AppleSong | None = None
+        if recording.isrcs:
+            by_isrc = self._apple_by_isrc(recording.isrcs)
+            if by_isrc:
+                apple = min(by_isrc, key=lambda c: _distance(c, recording.length_ms))
+                result.method = MatchMethod.ISRC
+        if apple is None:
+            candidates = self._apple_search(f"{artist} {recording.title}")
+            apple, result.reason = pick_search_match(
+                candidates, [recording.title], [artist], recording.length_ms, self._tolerance
+            )
+            result.method = MatchMethod.APPLE_SEARCH if apple else MatchMethod.MBID_ONLY
+
+        result.song = upsert_resolved_song(
+            self._conn,
+            ResolvedSong(
+                mbid=recording.mbid,
+                isrc=(apple.isrc if apple else None)
+                or (recording.isrcs[0] if recording.isrcs else None),
+                apple_id=apple.apple_id if apple else None,
+                title=(apple.title if apple else "") or recording.title,
+                artist=(apple.artist if apple else "") or artist,
+                artist_mbid=recording.artist_mbids[0] if recording.artist_mbids else None,
+                duration_ms=(apple.duration_ms if apple else None) or recording.length_ms,
+                genres=apple.genres if apple else [],
+            ),
+        )
+        return result
+
+    def link_isrc(
+        self, song: Song, prefer: Callable[[list[UUID]], UUID | None] | None = None
+    ) -> Song | None:
+        """Give an Apple-ID-only row its recording MBID via its ISRC.
+
+        MusicBrainz may list several recordings for one ISRC; `prefer` picks one (e.g.
+        the one item2vec knows best), defaulting to MusicBrainz's first. Returns the
+        updated row, or None when nothing was linked (no ISRC, unknown to MusicBrainz,
+        or that MBID already sits on another row: see `upsert_resolved_song`).
+        """
+        if song.mbid is not None or not song.isrc:
+            return None
+        mbids = self._recordings_by_isrc(song.isrc)
+        chosen = (prefer or (lambda m: m[0] if m else None))(mbids)
+        if chosen is None:
+            return None
+        updated = upsert_resolved_song(
+            self._conn,
+            ResolvedSong(
+                mbid=chosen,
+                isrc=song.isrc,
+                apple_id=song.apple_id,
+                title=song.title,
+                artist=song.artist,
+                duration_ms=song.duration_ms,
+                genres=song.genres,
+            ),
+        )
+        return updated if updated.id == song.id and updated.mbid == chosen else None
+
     def resolve_many(self, items: Iterable[tuple[str, str, int | None]]) -> list[Resolution]:
         return [self.resolve(artist, title, duration) for artist, title, duration in items]
 
@@ -448,17 +540,31 @@ class SongResolver:
         )
         return found
 
-    def _recording(self, mbid: UUID) -> Recording | None:
+    def _recording(self, mbid: UUID, need_artist: bool = False) -> Recording | None:
+        """`need_artist` refetches hits cached before artist credits were requested."""
         key = str(mbid)
         entry = self._cache.get("musicbrainz_recording", key)
         if entry is not None and self._fresh(entry):
-            return _RECORDING.validate_python(entry.value)
+            cached = _RECORDING.validate_python(entry.value)
+            if not (need_artist and cached is not None and cached.artist_credit_name is None):
+                return cached
         found = self._mb.recording(mbid)
         self._cache.put(
             "musicbrainz_recording",
             key,
             found is not None,
             _RECORDING.dump_python(found, mode="json"),
+        )
+        return found
+
+    def _recordings_by_isrc(self, isrc: str) -> list[UUID]:
+        key = isrc.upper()
+        entry = self._cache.get("musicbrainz_isrc", key)
+        if entry is not None and self._fresh(entry):
+            return _UUIDS.validate_python(entry.value)
+        found = self._mb.recordings_by_isrc(key)
+        self._cache.put(
+            "musicbrainz_isrc", key, bool(found), _UUIDS.dump_python(found, mode="json")
         )
         return found
 

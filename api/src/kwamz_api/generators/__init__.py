@@ -3,12 +3,12 @@
 import importlib
 from collections.abc import Callable
 
-from kwamz_api.generators import dummy
+from kwamz_api.generators import dummy, item2vec
 from kwamz_core.radio import GeneratorDeps, RadioGenerator
 
 type GeneratorFactory = Callable[[GeneratorDeps], RadioGenerator]
 
-BUILT_IN: dict[str, GeneratorFactory] = {"dummy": dummy.build}
+BUILT_IN: dict[str, GeneratorFactory] = {"dummy": dummy.build, "item2vec": item2vec.build}
 
 
 def load_generator(spec: str, deps: GeneratorDeps) -> RadioGenerator | None:

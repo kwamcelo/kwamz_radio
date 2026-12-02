@@ -62,12 +62,24 @@ class RecordingMatch(BaseModel):
 
 
 class Recording(BaseModel):
-    """A MusicBrainz recording with its ISRCs."""
+    """A MusicBrainz recording with its ISRCs and artist credit."""
 
     mbid: UUID  # may differ from the requested MBID when MusicBrainz merged recordings
     title: str
     length_ms: int | None = None
     isrcs: list[str] = []
+    # None in cache entries written before artist credits were requested.
+    artist_credit_name: str | None = None
+    artist_mbids: list[UUID] = []
+
+
+def _artist_credit(body: dict[str, Any]) -> tuple[str | None, list[UUID]]:
+    credits = body.get("artist-credit")
+    if not credits:
+        return None, []
+    name = "".join(f"{c.get('name', '')}{c.get('joinphrase', '')}" for c in credits).strip()
+    mbids = [UUID(c["artist"]["id"]) for c in credits if c.get("artist", {}).get("id")]
+    return name or None, mbids
 
 
 def _client(base_url: str, http: httpx.Client | None) -> httpx.Client:
@@ -152,15 +164,32 @@ class MusicBrainzClient:
         body = _get_json(
             self._http,
             f"/ws/2/recording/{mbid}",
-            {"inc": "isrcs", "fmt": "json"},
+            {"inc": "isrcs+artist-credits", "fmt": "json"},
             self._sleep,
             before_request=self._limiter.wait,
         )
         if not body or not body.get("id"):
             return None
+        credit, artist_mbids = _artist_credit(body)
         return Recording(
             mbid=body["id"],
             title=body.get("title", ""),
             length_ms=body.get("length") or None,
             isrcs=[i.upper() for i in body.get("isrcs", [])],
+            artist_credit_name=credit,
+            artist_mbids=artist_mbids,
         )
+
+    def recordings_by_isrc(self, isrc: str) -> list[UUID]:
+        """Recording MBIDs carrying this ISRC (MusicBrainz duplicates often share one),
+        in MusicBrainz's order. Empty when MusicBrainz doesn't know the ISRC."""
+        body = _get_json(
+            self._http,
+            f"/ws/2/isrc/{isrc.upper()}",
+            {"fmt": "json"},
+            self._sleep,
+            before_request=self._limiter.wait,
+        )
+        if not body:
+            return []
+        return [UUID(r["id"]) for r in body.get("recordings", []) if r.get("id")]

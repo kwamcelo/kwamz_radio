@@ -8,5 +8,17 @@
   "isrcs": [
     "GBAYE1900123",
     "usxyz1900456"
+  ],
+  "artist-credit": [
+    {
+      "name": "Night Tapes",
+      "joinphrase": "",
+      "artist": {
+        "id": "5b11f4ce-a62d-471e-81fc-a69a8278c7da",
+        "name": "Night Tapes",
+        "sort-name": "Night Tapes",
+        "disambiguation": ""
+      }
+    }
   ]
 }

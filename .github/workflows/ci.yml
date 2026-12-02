@@ -59,6 +59,7 @@ jobs:
             ml:
               - *python
               - ml/**
+              - supabase/**
 
   app:
     name: app
@@ -127,6 +128,18 @@ jobs:
     needs: changes
     if: needs.changes.outputs.ml == 'true'
     runs-on: ubuntu-latest
+    # item2vec publishing tests write embeddings to a throwaway database.
+    services:
+      db:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_USER: kwamz
+          POSTGRES_PASSWORD: kwamz
+          POSTGRES_DB: kwamz_radio
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U kwamz -d kwamz_radio"
+          --health-interval 2s --health-timeout 3s --health-retries 15
     steps:
       - uses: actions/checkout@v7
       - uses: ./.github/actions/setup-python

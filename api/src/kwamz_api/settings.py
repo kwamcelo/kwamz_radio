@@ -21,7 +21,9 @@ class Settings(BaseSettings):
     apple_musickit_private_key_path: Path | None = None
     apple_music_storefront: str = "ca"
 
-    # Which RadioGenerator builds radios: "dummy", "package.module:factory", or "" for none.
+    # Which RadioGenerator builds radios: "dummy" (default), "item2vec" (tuned with
+    # ITEM2VEC_* variables, see kwamz_api.generators.item2vec), "package.module:factory",
+    # or "" for none.
     radio_generator: str = "dummy"
 
     # Export uploads (C2). The web upload page signs in with Supabase in the browser.

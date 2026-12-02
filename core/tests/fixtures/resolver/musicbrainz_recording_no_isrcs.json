@@ -5,5 +5,17 @@
   "video": false,
   "disambiguation": "",
   "first-release-date": "2019-05-10",
-  "isrcs": []
+  "isrcs": [],
+  "artist-credit": [
+    {
+      "name": "Night Tapes",
+      "joinphrase": "",
+      "artist": {
+        "id": "5b11f4ce-a62d-471e-81fc-a69a8278c7da",
+        "name": "Night Tapes",
+        "sort-name": "Night Tapes",
+        "disambiguation": ""
+      }
+    }
+  ]
 }
