@@ -3,6 +3,7 @@
 !.env.example
 data/
 exports/
+!pipeline/tests/fixtures/exports/
 *.parquet
 *.p8
 node_modules/

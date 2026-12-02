@@ -50,6 +50,7 @@ jobs:
             api:
               - *python
               - api/**
+              - pipeline/**  # the API runs export imports (kwamz_pipeline.imports)
               - supabase/**
             pipeline:
               - *python

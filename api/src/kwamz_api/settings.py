@@ -1,6 +1,7 @@
 from functools import lru_cache
 from pathlib import Path
 
+from pydantic import field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -22,6 +23,25 @@ class Settings(BaseSettings):
 
     # Which RadioGenerator builds radios: "dummy", "package.module:factory", or "" for none.
     radio_generator: str = "dummy"
+
+    # Export uploads (C2). The web upload page signs in with Supabase in the browser.
+    supabase_publishable_key: str = ""
+    # Where uploads, plays and sessions go: R2 when configured, else `imports_store_dir`
+    # (local dev). With neither, uploads are refused.
+    r2_endpoint: str = ""
+    r2_access_key_id: str = ""
+    r2_secret_access_key: str = ""
+    r2_bucket: str = ""
+    imports_store_dir: Path | None = None
+    # Same key as B1, so app users and ListenBrainz users are hashed alike.
+    listenbrainz_user_hash_key: str = ""
+    max_upload_mb: int = 1024
+
+    @field_validator("imports_store_dir", mode="before")
+    @classmethod
+    def _empty_is_unset(cls, value: object) -> object:
+        # `IMPORTS_STORE_DIR=` in .env means "not set", not the current directory.
+        return None if value == "" else value
 
     @property
     def supabase_issuer(self) -> str:

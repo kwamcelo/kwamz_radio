@@ -1,6 +1,27 @@
 {
   "components": {
     "schemas": {
+      "Body_create_import": {
+        "properties": {
+          "consent": {
+            "description": "The uploader agreed to the consent text on the upload page.",
+            "title": "Consent",
+            "type": "boolean"
+          },
+          "file": {
+            "contentMediaType": "application/octet-stream",
+            "description": "The export ZIP as downloaded.",
+            "title": "File",
+            "type": "string"
+          }
+        },
+        "required": [
+          "file",
+          "consent"
+        ],
+        "title": "Body_create_import",
+        "type": "object"
+      },
       "CreateRadio": {
         "properties": {
           "parent_radio_id": {
@@ -159,6 +180,159 @@
         },
         "title": "HTTPValidationError",
         "type": "object"
+      },
+      "Import": {
+        "description": "One uploaded listening-history export and how far it got.",
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "error": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Why it failed, for the uploader.",
+            "title": "Error"
+          },
+          "finished_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Finished At"
+          },
+          "id": {
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "matched_rows": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Plays resolved to a song.",
+            "title": "Matched Rows"
+          },
+          "playable_rows": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Plays resolved to a song on Apple Music.",
+            "title": "Playable Rows"
+          },
+          "progress": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ImportProgress"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Songs resolved so far, while processing."
+          },
+          "source": {
+            "$ref": "#/components/schemas/ImportSource"
+          },
+          "status": {
+            "$ref": "#/components/schemas/ImportStatus"
+          },
+          "summary": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "When done, e.g. \"18,432 plays, 87% matched, 74% playable\".",
+            "title": "Summary"
+          },
+          "total_rows": {
+            "anyOf": [
+              {
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Music plays found in the export.",
+            "title": "Total Rows"
+          }
+        },
+        "required": [
+          "id",
+          "source",
+          "status",
+          "total_rows",
+          "matched_rows",
+          "playable_rows",
+          "summary",
+          "progress",
+          "error",
+          "created_at",
+          "finished_at"
+        ],
+        "title": "Import",
+        "type": "object"
+      },
+      "ImportProgress": {
+        "properties": {
+          "songs_done": {
+            "title": "Songs Done",
+            "type": "integer"
+          },
+          "songs_total": {
+            "title": "Songs Total",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "songs_done",
+          "songs_total"
+        ],
+        "title": "ImportProgress",
+        "type": "object"
+      },
+      "ImportSource": {
+        "enum": [
+          "spotify",
+          "apple"
+        ],
+        "type": "string"
+      },
+      "ImportStatus": {
+        "enum": [
+          "pending",
+          "processing",
+          "done",
+          "failed"
+        ],
+        "type": "string"
       },
       "Me": {
         "properties": {
@@ -636,6 +810,142 @@
         "summary": "Health",
         "tags": [
           "health"
+        ]
+      }
+    },
+    "/imports": {
+      "get": {
+        "description": "The user's uploads, newest first.",
+        "operationId": "list_imports",
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "items": {
+                    "$ref": "#/components/schemas/Import"
+                  },
+                  "title": "Response List Imports",
+                  "type": "array"
+                }
+              }
+            },
+            "description": "Successful Response"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "List Imports",
+        "tags": [
+          "imports"
+        ]
+      },
+      "post": {
+        "description": "Upload a Spotify Extended Streaming History or Apple Media Services ZIP.\n\nOnly the listening-history files are kept from the ZIP; it is processed in the\nbackground (poll `GET /imports/{import_id}`).",
+        "operationId": "create_import",
+        "requestBody": {
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "$ref": "#/components/schemas/Body_create_import"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "202": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Import"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "400": {
+            "description": "No consent, or not a Spotify / Apple export"
+          },
+          "413": {
+            "description": "Too large"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          },
+          "503": {
+            "description": "Uploads are not configured"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Create Import",
+        "tags": [
+          "imports"
+        ]
+      }
+    },
+    "/imports/{import_id}": {
+      "get": {
+        "operationId": "get_import",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "import_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Import Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Import"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "404": {
+            "description": "Not found"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Import",
+        "tags": [
+          "imports"
         ]
       }
     },

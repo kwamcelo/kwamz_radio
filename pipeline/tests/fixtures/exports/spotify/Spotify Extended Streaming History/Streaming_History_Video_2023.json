@@ -1,0 +1,25 @@
+[
+  {
+    "ts": "2023-05-03T20:00:00Z",
+    "username": "fixture-user",
+    "platform": "iOS 16.4.1 (iPhone14,5)",
+    "ms_played": 60000,
+    "conn_country": "CA",
+    "ip_addr_decrypted": "192.0.2.10",
+    "user_agent_decrypted": "unknown",
+    "master_metadata_track_name": null,
+    "master_metadata_album_artist_name": null,
+    "master_metadata_album_album_name": null,
+    "spotify_track_uri": null,
+    "episode_name": "A Fixture Video Episode",
+    "episode_show_name": "Fixture Video Show",
+    "spotify_episode_uri": "spotify:episode:0000000000000000000014",
+    "reason_start": "clickrow",
+    "reason_end": "endplay",
+    "shuffle": false,
+    "skipped": null,
+    "offline": false,
+    "offline_timestamp": 1683143940,
+    "incognito_mode": false
+  }
+]
