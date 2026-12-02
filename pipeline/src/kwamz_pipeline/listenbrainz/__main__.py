@@ -1,4 +1,4 @@
-"""CLI: `uv run python -m kwamz_pipeline.listenbrainz {download,sessions,artists} ...`.
+"""CLI: `uv run python -m kwamz_pipeline.listenbrainz {spark,spark-compact,artists,...} ...`.
 
 See README.md ("ListenBrainz ingestion") for the full run.
 """
@@ -11,12 +11,19 @@ import sys
 from dataclasses import asdict
 from datetime import UTC, date, datetime, time
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import pyarrow.parquet as pq
 
 from kwamz_pipeline.listenbrainz.listens import Window
 
+if TYPE_CHECKING:
+    from kwamz_pipeline.r2 import Uploader
+
 USER_KEY_ENV = "LISTENBRAINZ_USER_HASH_KEY"
+# `spark` exits with this when the dump doesn't look as expected or has left the mirror
+# (spark.DumpFormatError, spark.DumpGone): retrying won't help.
+FORMAT_ERROR_EXIT = 3
 # Keep every listen by default: B2 can still pick a period from each session's timestamps.
 # Nothing real predates scrobbling (Last.fm, 2002); earlier stamps are broken device clocks.
 EARLIEST_LISTEN = date(2002, 1, 1)
@@ -64,15 +71,93 @@ def cmd_download(args: argparse.Namespace) -> None:
         print(path)
 
 
+def _window(args: argparse.Namespace) -> Window:
+    window = default_window(datetime.now(UTC).date())
+    return Window(
+        _day(args.start) if args.start else window.start,
+        _day(args.end) if args.end else window.end,
+    )
+
+
+def cmd_spark(args: argparse.Namespace) -> None:
+    import shutil
+
+    from kwamz_pipeline.listenbrainz import dumps, spark
+    from kwamz_pipeline.net import make_client
+    from kwamz_pipeline.r2 import R2Uploader
+
+    logging.basicConfig(level=logging.WARNING)
+    key = _user_key()
+    # Only the compact copy is uploaded, once every piece is done.
+    uploader = None if args.no_upload else R2Uploader.from_env()
+    args.out.mkdir(parents=True, exist_ok=True)
+    spark.clear_temp(args.out)
+    fetch = dumps.curl_fetch if shutil.which("curl") else None
+    with make_client(timeout=120) as client:
+        # A run stays on the dump it started with, even once a newer one is out.
+        url = args.url or spark.pinned_url(args.out) or spark.latest_spark_url(client)
+        print(f"processing {url} piece by piece, newest first", file=sys.stderr)
+        try:
+            result = spark.run(
+                client,
+                url,
+                args.out,
+                _window(args),
+                user_key=key,
+                connections=args.connections,
+                min_mapped=args.min_mapped,
+                limit=args.pieces,
+                progress=lambda line: print(line, file=sys.stderr, flush=True),
+                fetch=fetch,
+            )
+        except (spark.DumpFormatError, spark.DumpGone) as error:
+            # Not worth retrying: it needs a look. The download helper stops on this.
+            print(f"stopped: {error}", file=sys.stderr)
+            sys.exit(FORMAT_ERROR_EXIT)
+    done = len(spark.done_pieces(args.out))
+    print(
+        json.dumps(
+            {"processed": len(result.processed), "pieces_done": done, "pieces": result.total}
+        )
+    )
+    if done >= result.total:
+        print(spark.finalize(args.out, _window(args), pieces_total=result.total).to_json())
+        _compact(args.out, uploader)
+
+
+def _compact(out: Path, uploader: "Uploader | None") -> None:
+    from kwamz_pipeline.listenbrainz import compact
+
+    report = compact.build(
+        out, uploader=uploader, progress=lambda line: print(line, file=sys.stderr, flush=True)
+    )
+    print(report.to_json())
+
+
+def cmd_spark_finalize(args: argparse.Namespace) -> None:
+    from kwamz_pipeline.listenbrainz import spark
+
+    print(spark.finalize(args.out, _window(args)).to_json())
+
+
+def cmd_spark_compact(args: argparse.Namespace) -> None:
+    from kwamz_pipeline.listenbrainz import spark
+    from kwamz_pipeline.r2 import R2Uploader
+
+    uploader = None
+    if not args.no_upload:
+        done, total = len(spark.done_pieces(args.out)), spark.pieces_total(args.out)
+        if total is None or done < total:
+            sys.exit(f"only {done}/{total or '?'} pieces done: rerun with --no-upload to try it")
+        uploader = R2Uploader.from_env()
+    _compact(args.out, uploader)
+
+
 def cmd_sessions(args: argparse.Namespace) -> None:
     from kwamz_pipeline.listenbrainz.run import process_dump
     from kwamz_pipeline.r2 import R2Uploader
 
-    window = default_window(datetime.now(UTC).date())
-    window = Window(
-        _day(args.start) if args.start else window.start,
-        _day(args.end) if args.end else window.end,
-    )
+    window = _window(args)
     uploader = None if args.no_upload else R2Uploader.from_env()
     report = process_dump(
         args.dump,
@@ -82,6 +167,7 @@ def cmd_sessions(args: argparse.Namespace) -> None:
         uploader=uploader,
         delete_dump=not args.keep_dump,
         buckets=args.buckets,
+        min_kept=args.min_kept,
     )
     print(report.to_json())
 
@@ -120,7 +206,53 @@ def main(argv: list[str] | None = None) -> None:
     )
     p.set_defaults(func=cmd_download)
 
-    p = sub.add_parser("sessions", help="filter + sessionise a dump, upload to R2")
+    window_help = f"YYYY-MM-DD, inclusive (default: {EARLIEST_LISTEN}, i.e. all listens)"
+
+    p = sub.add_parser(
+        "spark",
+        help="fetch + sessionise the spark dump piece by piece (newest first), upload to R2",
+    )
+    p.add_argument("--url", help="exact spark .tar URL (default: the run's dump, else the newest)")
+    p.add_argument("--out", type=Path, default=Path("data/listenbrainz/spark"))
+    p.add_argument("--start", help=window_help)
+    p.add_argument("--end", help="YYYY-MM-DD, exclusive (default: today)")
+    p.add_argument("--connections", type=int, default=4, help="parallel range requests")
+    p.add_argument(
+        "--min-mapped",
+        type=float,
+        default=0.5,
+        help="stop if a piece has fewer listens with a recording MBID than this share",
+    )
+    p.add_argument("--pieces", type=int, help="stop after this many pieces (default: all)")
+    p.add_argument(
+        "--no-upload",
+        action="store_true",
+        help="don't upload the compact copy at the end (the sessions themselves never are)",
+    )
+    p.set_defaults(func=cmd_spark)
+
+    p = sub.add_parser(
+        "spark-finalize", help="total the counts of the pieces done so far (+ report.json)"
+    )
+    p.add_argument("--out", type=Path, default=Path("data/listenbrainz/spark"))
+    p.add_argument("--start", help=window_help)
+    p.add_argument("--end", help="YYYY-MM-DD, exclusive (default: today)")
+    p.set_defaults(func=cmd_spark_finalize)
+
+    p = sub.add_parser(
+        "spark-compact",
+        help="the small copy of the sessions for R2 (songs as numbers; under 10 GB)",
+    )
+    p.add_argument("--out", type=Path, default=Path("data/listenbrainz/spark"))
+    p.add_argument(
+        "--no-upload", action="store_true", help="only build it (works before every piece is done)"
+    )
+    p.set_defaults(func=cmd_spark_compact)
+
+    p = sub.add_parser(
+        "sessions",
+        help="filter + sessionise a JSON listens dump (only client-submitted MBIDs; use spark)",
+    )
     p.add_argument("dump", type=Path, help="listens dump .tar.zst")
     p.add_argument("--out", type=Path, default=Path("data/listenbrainz/out"))
     p.add_argument(
@@ -130,6 +262,12 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--buckets", type=int, default=256, help="user buckets (memory vs files)")
     p.add_argument("--no-upload", action="store_true", help="skip the R2 upload")
     p.add_argument("--keep-dump", action="store_true", help="don't delete the dump")
+    p.add_argument(
+        "--min-kept",
+        type=float,
+        default=0.5,
+        help="upload and delete the dump only if at least this share of lines was kept",
+    )
     p.set_defaults(func=cmd_sessions)
 
     p = sub.add_parser("artists", help="MusicBrainz tags + similar artists into the DB")

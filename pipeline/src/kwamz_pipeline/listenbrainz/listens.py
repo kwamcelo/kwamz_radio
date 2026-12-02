@@ -1,8 +1,12 @@
 """Streaming reader for ListenBrainz listens dumps.
 
 A listens dump (full or incremental) is a `.tar.zst` holding `*.listens` files, each
-with one JSON listen per line. We never extract it: the archive is decompressed and
-read member by member, line by line.
+with one JSON listen per line. Its lines carry what clients submitted, so only the few
+that sent a recording MBID themselves are usable: the full history comes from the spark
+dump instead (`spark.py`), which ListenBrainz has already mapped to MBIDs.
+
+We never extract a dump: the archive is decompressed and read member by member, line by
+line.
 """
 
 import re
@@ -48,6 +52,14 @@ class Window:
     @property
     def end_ts(self) -> int:
         return int(self.end.timestamp())
+
+
+# Give up early when nothing at all is usable: the format isn't what we expect.
+EARLY_CHECK_LINES = 1_000_000
+
+
+class NothingUsable(RuntimeError):
+    """Not a single usable listen in the first EARLY_CHECK_LINES lines."""
 
 
 @dataclass(slots=True)
@@ -118,7 +130,8 @@ def parse_listen(line: bytes) -> Listen | None:
     if recording is None:
         return None
 
-    ts = _timestamp(doc.get("listened_at"))
+    # The dumps call it "timestamp"; the API (and older dumps) "listened_at".
+    ts = _timestamp(doc["timestamp"] if "timestamp" in doc else doc.get("listened_at"))
     if ts is None:
         return None
 
@@ -156,6 +169,10 @@ def iter_listens(path: Path, window: Window, stats: ScanStats | None = None) -> 
                 continue
             for line in fileobj:
                 stats.lines += 1
+                if stats.lines == EARLY_CHECK_LINES and stats.matched == 0:
+                    raise NothingUsable(
+                        f"no usable listen in the first {EARLY_CHECK_LINES:,} lines of {path}"
+                    )
                 # Cheap pre-filter: most unmapped listens never need JSON parsing.
                 if b"recording_mbid" not in line:
                     stats.unusable += 1

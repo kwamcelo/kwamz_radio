@@ -9,6 +9,13 @@ from kwamz_pipeline.listenbrainz.sessions import SessionStats, build_sessions
 from kwamz_pipeline.r2 import Uploader, upload_tree
 
 R2_PREFIX = "listenbrainz/sessions"
+# Below this share of scanned lines kept, the run is treated as broken: nothing is
+# uploaded and the dump is not deleted.
+DEFAULT_MIN_KEPT = 0.5
+
+
+class TooFewKept(RuntimeError):
+    """The run kept too few listens to be trusted; the dump was left in place."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,10 +59,13 @@ def process_dump(
     uploader: Uploader | None,
     delete_dump: bool = True,
     buckets: int = 256,
+    min_kept: float = DEFAULT_MIN_KEPT,
 ) -> Report:
     """Process one dump into `out_dir/<dump name>/`; upload it and delete the dump if asked.
 
-    The dump is deleted only after the output was written (and uploaded, if uploading).
+    The dump is deleted only after the output was written (and uploaded, if uploading),
+    and only if at least `min_kept` of its lines became session listens: otherwise
+    TooFewKept is raised with nothing uploaded or deleted (the report is still written).
     """
     name = dump_name(dump)
     run_dir = out_dir / name
@@ -85,6 +95,13 @@ def process_dump(
         r2_prefix=prefix,
     )
     (run_dir / "report.json").write_text(report.to_json() + "\n")
+    kept_share = report.listens_kept / report.lines_scanned if report.lines_scanned else 0.0
+    if kept_share < min_kept:
+        raise TooFewKept(
+            f"only {kept_share:.1%} of {report.lines_scanned:,} lines were kept "
+            f"(minimum {min_kept:.0%}); nothing uploaded, {dump.name} not deleted. "
+            f"See {run_dir / 'report.json'}"
+        )
 
     if uploader is not None and prefix is not None:
         upload_tree(uploader, run_dir, prefix)

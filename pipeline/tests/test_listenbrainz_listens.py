@@ -113,3 +113,24 @@ def test_scan_reads_a_plain_tar(fixture_dump: Path, tmp_path: Path) -> None:
         zstandard.ZstdDecompressor().decompressobj().decompress(fixture_dump.read_bytes())
     )
     assert len(list(iter_listens(plain, WINDOW))) == 14
+
+
+def test_parses_the_real_dump_line_shape() -> None:
+    # As in listenbrainz-listens-dump-2789 (2026-11): "timestamp", not "listened_at", and
+    # only a client-submitted recording MBID (the dumps carry no server mapping).
+    line = orjson.dumps(
+        {
+            "user_id": 142888,
+            "user_name": "someone",
+            "timestamp": 1101862775,
+            "track_metadata": {
+                "track_name": "Song",
+                "artist_name": "Artist",
+                "additional_info": {"recording_mbid": rec(1), "artist_mbids": [rec(2)]},
+            },
+            "recording_msid": "1550254b-1771-4679-a0dd-e84014969c95",
+        }
+    )
+    listen = parse_listen(line)
+    assert listen is not None
+    assert (listen.user, listen.ts, listen.recording_mbid) == ("id:142888", 1101862775, rec(1))

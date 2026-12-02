@@ -85,32 +85,46 @@ print(match_report(results).summary())  # "18,432 plays, 87% matched"
 - Service outages raise (`MetadataUnavailable`, `AppleMusicUnavailable`) instead of being logged as misses.
 ## ListenBrainz ingestion
 
-`kwamz_pipeline.listenbrainz` turns a ListenBrainz listens dump (CC0) into listening sessions for item2vec, and fills `artists` / `similar_artists` for the seed fallbacks. It never extracts the dump: the `.tar.zst` is streamed line by line, and sessionising runs one user bucket at a time, so memory stays bounded.
+`kwamz_pipeline.listenbrainz` turns ListenBrainz's listening history (CC0) into listening sessions for item2vec, and fills `artists` / `similar_artists` for the seed fallbacks.
 
-1. **Filter:** keep listens with a recording MBID (server-side `mbid_mapping` first, client-submitted `additional_info` otherwise) inside a date window, `[--start, --end)`, defaulting to every listen (2002 onwards; earlier timestamps are broken clocks) up to today. B2 can still choose a period from the session timestamps.
-2. **Sessionise per user:** drop exact duplicates (same user, time and recording); a gap of more than 30 min starts a new session; drop sessions with fewer than 3 tracks.
-3. **Write** `data/listenbrainz/out/<dump name>/`:
-   - `sessions/year=YYYY/month=MM/part-NNNN.parquet` with `user_hash, session_id, ts, recording_mbid, artist_mbid`, partitioned by the month each session starts. `user_hash` is a keyed HMAC of the ListenBrainz user, so no user names are written. `session_id` is deterministic.
-   - `recording_counts.parquet`, `artist_counts.parquet` (listens per recording / artist) and `report.json` (listens kept, users, sessions, unique recordings, and what was dropped).
-4. **Upload** that folder to R2 under `listenbrainz/sessions/<dump name>/`, then **delete the dump**. The dump is kept if anything fails, or with `--keep-dump`.
+**Use the spark dump.** Each full dump on the mirror has two archives with the same listens:
+- `listenbrainz-listens-dump-*.tar.zst` (JSON lines) only holds what clients submitted: artist and title text and an internal `recording_msid`. Almost no line has a recording MBID (about 1 in 100 in dump 2789), so it can't build sessions.
+- `listenbrainz-spark-dump-*.tar` holds the same listens already mapped to MBIDs by ListenBrainz (about 90–97% mapped). It's an uncompressed tar of Parquet files `N.parquet` that together are one stream sorted by listen time, cut into pieces of about 180 MB (~2 million listens, days to weeks each; about 1,500 pieces).
+
+`spark` processes that archive **a piece at a time, newest first**, straight from the mirror:
+1. **Map** the archive once: one small range request per member header (tens of minutes; saved as it goes and resumed after a failure).
+2. **Fetch** one piece with range requests (4 parallel connections, `--connections`), and delete it once processed. The ~263 GB archive never sits on disk.
+3. **Check** before trusting it: the columns and types must match, a piece with 10,000+ listens must have at least half of them mapped (`--min-mapped`), it must be sorted by time and end before the newer piece starts. Otherwise the run stops (exit code 3) without marking anything done.
+4. **Filter:** keep listens with a recording MBID inside `[--start, --end)` (default: 2002 up to today).
+5. **Sessionise per user:** drop exact duplicates (same user, time and recording); a gap of more than 30 min starts a new session; drop sessions with fewer than 3 tracks. Each user's first session in a piece that could continue in the older piece is held back (`carry/`) and joined to it, so sessions spanning two pieces stay whole.
+6. **Write** under `data/listenbrainz/spark/` (all of it stays on this Mac; see step 9 for R2):
+   - `sessions/year=YYYY/month=MM/part-NNNNN.parquet` with `user_hash, session_id, ts, recording_mbid, artist_mbid`, by the month each session starts. `user_hash` is a keyed HMAC of `id:<ListenBrainz user id>`, so no user ids are written. `session_id` is deterministic. About 43 MB per piece.
+   - `counts/…` per-piece listen counts (local only, ~25 MB a piece: inputs to the totals), and `pieces/NNNNN.json` (that piece's stats), written last: it marks the piece done.
+7. **Resume:** rerunning continues with the next piece. A run stays on the dump it started with (`dump.json`), because another dump cuts its pieces differently; the mirror keeps only the two newest full dumps (about 4 weeks), and if the run's dump disappears first, `spark` stops and says so.
+8. **Totals:** when every piece is done, `spark` writes `recording_counts.parquet`, `artist_counts.parquet` and `report.json`. `spark-finalize` writes them early, from the pieces done so far, e.g. to train B2 on recent years while older ones download.
+9. **Compact copy for R2:** then `spark` builds `compact/` from the sessions and uploads it to `listenbrainz/compact/`. The full sessions (~65 GB) would cost money on R2; the compact copy fits in its free 10 GB:
+   - `recordings.parquet`: `id, recording_mbid, artist_mbid, listens`, one row per song, id 0 the most listened.
+   - `sessions/year=YYYY/month=MM/part-NNNNN.parquet`: `user, start, tracks`, one row per session, `tracks` the song ids in play order. Users are plain numbers (no hash).
+   - Left out: each listen's own time, and a per-listen artist (a song keeps the first artist it was credited to).
+   - It is checked to hold every listen and session of the pieces done, and is never uploaded over 9.5 GB. `spark-compact --no-upload` builds it early to look at; without `--no-upload` it only uploads once every piece is done.
 
 ```bash
 set -a; . ./.env; set +a                  # R2_*, LISTENBRAINZ_USER_HASH_KEY, DATABASE_URL
-uv run python -m kwamz_pipeline.listenbrainz download            # newest full dump → data/listenbrainz/dumps/
-uv run python -m kwamz_pipeline.listenbrainz sessions data/listenbrainz/dumps/listenbrainz-listens-dump-*-full.tar.zst \
-  --start 2023-01-01 --end 2026-01-01      # prints the report
+uv run python -m kwamz_pipeline.listenbrainz spark                     # newest full dump, every piece
+uv run python -m kwamz_pipeline.listenbrainz spark-finalize            # totals from the pieces done
+uv run python -m kwamz_pipeline.listenbrainz spark-compact --no-upload # compact copy of the pieces done
 DATABASE_URL="$SUPABASE_DB_URL" uv run python -m kwamz_pipeline.listenbrainz artists \
-  data/listenbrainz/out/<dump name>/artist_counts.parquet --top 50000
+  data/listenbrainz/spark/artist_counts.parquet --top 50000
 ```
 
-- `download --kind incremental` fetches the newest incremental dump instead, and `--url` takes an exact archive. The mirror is slow per connection, so the dump is fetched in 64 MB pieces over 4 parallel connections (`--connections`; the mirror refuses more than about 6 from one address): its speed varies a lot (measured 0.2–14 MB/s over 4–6 connections), so the ~265 GB full dump takes from about 7 hours to a few days. The progress line shows the current rate. Stopping it is safe: rerunning the same command fetches only the missing pieces. The finished file is checked against the published sha256.
-- `sessions --no-upload` skips R2. `--buckets` (default 256) trades memory for file count: each bucket is loaded whole in pass 2.
+- `spark --pieces N` stops after N pieces; `--no-upload` skips uploading the compact copy; `--url` takes an exact spark archive.
 - `artists` fetches MusicBrainz tags (most-voted first, into `artists.mb_tags`) and ListenBrainz Labs similar artists (into `similar_artists`) for the most-listened artists. Each API is called at most once a second, so the default 50,000 artists take about a day (run it overnight). Artists already fetched are skipped, so an interrupted run can just be restarted (`--refresh` refetches everything).
+- The older `download` + `sessions` commands still work on a JSON listens dump, but only keep the few client-submitted MBIDs. `sessions` now refuses to upload or delete the dump when under half of its lines were kept (`--min-kept`), and stops after the first million lines if none is usable.
 
 **What the owner does for the real run** (not automated, nothing downloads in CI):
 - Set `LISTENBRAINZ_USER_HASH_KEY` once (see `.env.example`) and keep it. Changing it changes every `user_hash` and `session_id`.
 - Create the R2 bucket (`R2_BUCKET`) and an API token with write access to it.
-- Free disk: the full listens dump is about 265 GB, plus a few GB of temporary spill files and output.
+- Free disk for the output only: about 100 GB for sessions and counts (one piece is downloaded at a time). Keep it: it is the only full copy once the dump leaves the mirror (an external-drive backup is worth it). R2 holds only the compact copy.
 - Record the output size from `report.json` (`output_bytes`) in the B1 PR.
 
 ## Export imports
