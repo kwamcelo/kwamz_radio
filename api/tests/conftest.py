@@ -159,7 +159,9 @@ def make_client(
             "generator": generator,
         } | overrides
         raise_errors = kwargs.pop("raise_server_exceptions", True)
-        settings = Settings(database_url=db_url, **kwargs.pop("settings", {}))
+        # Never reach a real R2 bucket from a local .env: tests pass their own store.
+        no_r2 = {"r2_bucket": "", "r2_endpoint": "", "imports_store_dir": None}
+        settings = Settings(database_url=db_url, **(no_r2 | kwargs.pop("settings", {})))
         app = create_app(settings, **kwargs)
         client = TestClient(app, raise_server_exceptions=raise_errors)
         client.__enter__()

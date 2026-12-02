@@ -113,6 +113,54 @@ DATABASE_URL="$SUPABASE_DB_URL" uv run python -m kwamz_pipeline.listenbrainz art
 - Free disk: the full listens dump is about 265 GB, plus a few GB of temporary spill files and output.
 - Record the output size from `report.json` (`output_bytes`) in the B1 PR.
 
+## Export imports
+
+`kwamz_pipeline.imports` turns listening-history exports into the same sessions Parquet as B1, so item2vec trains on them too:
+
+1. **Parse** to one common play row (`plays.py`): Spotify Extended Streaming History (`Streaming_History_Audio_*.json`) and Apple Music Play Activity CSV (from the Apple Media Services export, nested ZIPs and all). Podcasts, audiobooks, videos, Spotify private-session plays and Apple non-play events are dropped. Apple's paused or scrubbed segments of one play are merged, and both sources' end reasons map onto one vocabulary (`trackdone`, `fwdbtn`, `backbtn`, `clickrow`, `endplay`, `trackerror`, `unknown`). Nothing else in the export is read or kept (no IPs, devices or Spotify URIs).
+2. **Resolve** each distinct artist + title once with the C1 resolver. The import's report counts plays: "18,432 plays, 87% matched, 74% playable".
+3. **Store** the plays with their resolved songs: `exports/plays/<user_hash>/<import id>.parquet`.
+4. **Rebuild the user's sessions** from all their stored plays: drop Spotify/Apple duplicates (same song within ±2 min, Spotify kept), keep plays of 30 s or more with a recording MBID, then sessionise with B1's rules (30-min gap, at least 3 tracks, keyed HMAC user hash) into `exports/sessions/<user_hash>/sessions/year=YYYY/month=MM/`.
+
+**Web upload** (`/upload` on the API): sign in with Supabase (Sign in with Apple or Google, the same accounts as the app), agree to the consent text, upload the ZIP as downloaded. Only the history files are kept from it (`exports/uploads/<import id>.zip`) and are deleted once processed; uploads that failed are deleted by R2 30 days after upload (see below). A worker thread in the API processes uploads one at a time; the page shows the status. The JSON endpoints are `POST /imports`, `GET /imports` and `GET /imports/{id}`.
+
+**Owner CLI**, straight from disk (a ZIP, an unzipped folder or one history file; one `imports` row per source, so it shows on the status page too):
+
+```bash
+set -a; . ./.env; set +a      # DATABASE_URL, APPLE_*, LISTENBRAINZ_USER_HASH_KEY, R2_*
+DATABASE_URL="$SUPABASE_DB_URL" uv run python -m kwamz_pipeline.imports run ~/Downloads/my_spotify_data.zip --user <your users.id>
+DATABASE_URL="$SUPABASE_DB_URL" uv run python -m kwamz_pipeline.imports retry <import id>   # rerun a failed web upload
+```
+
+`--no-upload --out DIR` writes to a local folder instead of R2. Resolving is held to MusicBrainz's 1 request/s, so a first import of a big history (thousands of distinct songs) takes hours; everything is cached, so reruns are fast.
+
+**Upload expiry.** Failed uploads are kept so they can be retried, and R2 deletes anything under `exports/uploads/` 30 days after it was uploaded. Set the rule once per bucket (safe to rerun; it keeps the bucket's other lifecycle rules and only matches `exports/uploads/`, so `exports/plays/` and `exports/sessions/` are never expired):
+
+```bash
+set -a; . ./.env; set +a      # R2_*
+uv run python -m kwamz_pipeline.imports expire-uploads          # --days N to change it
+```
+
+### Web sign-in setup (owner, once)
+
+The page signs in through Supabase's OAuth redirect, which the native app doesn't use, so each provider needs a web client too. Below, `<ref>` is the Supabase project ref (from `SUPABASE_URL`) and `<api>` the API's public URL.
+
+**Sign in with Apple on the web:**
+1. developer.apple.com → Certificates, Identifiers & Profiles → Identifiers → **+** → *Services IDs* → Continue. Description `kwamz radio web`, identifier `kwamz.radio.web` → Continue → Register.
+2. Open `kwamz.radio.web` → tick **Sign in with Apple** → Configure. Primary App ID: `kwamz.radio`. Domains and Subdomains: `<ref>.supabase.co`. Return URLs: `https://<ref>.supabase.co/auth/v1/callback` → Next → Done → Continue → Save.
+3. Keys → **+** → name `kwamz radio sign in`, tick **Sign in with Apple** → Configure → Primary App ID `kwamz.radio` → Save → Continue → Register. Download the `.p8` (only possible once; keep it outside the repo) and note its Key ID. Your Team ID is at the top right of the portal.
+4. Make the OAuth client secret (a JWT signed with that key; Apple allows at most 6 months, so set a reminder to redo this step):
+   ```bash
+   uv run python -c "import jwt, time, sys; t = int(time.time()); print(jwt.encode({'iss': sys.argv[1], 'iat': t, 'exp': t + 180 * 86400, 'aud': 'https://appleid.apple.com', 'sub': 'kwamz.radio.web'}, open(sys.argv[3]).read(), algorithm='ES256', headers={'kid': sys.argv[2]}))" <TEAM_ID> <KEY_ID> /path/to/AuthKey_<KEY_ID>.p8
+   ```
+5. Supabase dashboard → Authentication → Sign In / Providers → **Apple**: Client IDs `kwamz.radio.web,kwamz.radio` (the Services ID first, for the web flow; the bundle ID stays for the app), Secret Key (for OAuth) = the JWT from step 4 → Save. Apple's user id is the same for the Services ID and the app (same team), so a friend gets the same account on both.
+
+**Google on the web:** Google Cloud console → APIs & Services → Credentials → the *Web application* OAuth client (the one whose ID is listed first in Supabase) → Authorized redirect URIs: add `https://<ref>.supabase.co/auth/v1/callback` → Save. In Supabase → Providers → **Google**, fill in that client's Client Secret (for OAuth).
+
+**Redirect URLs:** Supabase → Authentication → URL Configuration → Redirect URLs: add `<api>/upload` (and `http://localhost:8000/upload` for local testing). Without this Supabase sends people back to the Site URL instead of the upload page.
+
+**API settings:** `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`, R2 (or `IMPORTS_STORE_DIR` locally), the Apple MusicKit key and `LISTENBRAINZ_USER_HASH_KEY`. Without them `/imports` returns 503.
+
 ## Checks
 
 ```bash
