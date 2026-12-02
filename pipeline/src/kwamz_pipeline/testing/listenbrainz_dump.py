@@ -119,7 +119,7 @@ FILE_2: list[dict[str, Any]] = [
 USER_KEY = b"test-key-0123456789abcdef"
 
 
-def _lines(listens: list[dict[str, Any]]) -> bytes:
+def listens_file(listens: list[dict[str, Any]]) -> bytes:
     return b"".join(orjson.dumps(listen) + b"\n" for listen in listens)
 
 
@@ -143,7 +143,7 @@ def write_fixture_dump(directory: Path) -> Path:
         directory / f"{DUMP_ROOT}.tar.zst",
         {
             f"{DUMP_ROOT}/COPYING": b"CC0\n",
-            f"{DUMP_ROOT}/listens/1.listens": _lines(FILE_1) + b'{"recording_mbid": oops\n',
-            f"{DUMP_ROOT}/listens/2.listens": _lines(FILE_2),
+            f"{DUMP_ROOT}/listens/1.listens": listens_file(FILE_1) + b'{"recording_mbid": oops\n',
+            f"{DUMP_ROOT}/listens/2.listens": listens_file(FILE_2),
         },
     )
