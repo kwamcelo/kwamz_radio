@@ -19,6 +19,7 @@ MUSICBRAINZ_BASE = "https://musicbrainz.org"
 # https://musicbrainz.org/doc/MusicBrainz_API/Rate_Limiting: one request per second.
 MUSICBRAINZ_MIN_INTERVAL_S = 1.0
 MAX_ATTEMPTS = 4
+MAX_REDIRECTS = 3
 RETRY_STATUSES = {429, 502, 503, 504}
 
 Sleep = Callable[[float], None]
@@ -105,15 +106,32 @@ def _get_json(
     sleep: Sleep,
     before_request: Callable[[], None] = lambda: None,
 ) -> dict[str, Any] | None:
-    """GET JSON, retrying rate-limit and gateway errors. Returns None on 404."""
-    for attempt in range(MAX_ATTEMPTS):
+    """GET JSON, retrying rate-limit and gateway errors. Returns None on 404.
+
+    Follows a redirect on the same host: MusicBrainz answers an MBID it has merged into
+    another recording with a 301 to the surviving one (the body then carries its MBID).
+    Each hop is a request, so it waits for `before_request` too.
+    """
+    url: str | httpx.URL = path
+    query: dict[str, str] | None = params
+    redirects = 0
+    attempt = 0
+    while True:
         before_request()
         try:
-            response = http.get(path, params=params)
+            response = http.get(url) if query is None else http.get(url, params=query)
         except httpx.HTTPError as exc:
             raise MetadataUnavailable(f"{path}: {exc}") from exc
-        if response.status_code in RETRY_STATUSES and attempt + 1 < MAX_ATTEMPTS:
-            sleep(_retry_delay(response, attempt))
+        location = response.headers.get("location")
+        if response.is_redirect and location and redirects < MAX_REDIRECTS:
+            target = response.url.join(location)
+            if target.host != response.url.host:
+                raise MetadataUnavailable(f"{path}: redirected off {response.url.host}")
+            url, query, redirects = target, None, redirects + 1  # the query is in `target`
+            continue
+        attempt += 1
+        if response.status_code in RETRY_STATUSES and attempt < MAX_ATTEMPTS:
+            sleep(_retry_delay(response, attempt - 1))
             continue
         if response.status_code == 404:
             return None
@@ -123,7 +141,6 @@ def _get_json(
         except (httpx.HTTPError, ValueError) as exc:
             raise MetadataUnavailable(f"{path}: {exc}") from exc
         return body if isinstance(body, dict) else {}
-    raise AssertionError("unreachable")
 
 
 class ListenBrainzClient:
