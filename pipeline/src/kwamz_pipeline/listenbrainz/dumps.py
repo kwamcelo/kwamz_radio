@@ -2,6 +2,7 @@
 
 import hashlib
 import re
+import subprocess
 import threading
 import time
 from collections.abc import Callable
@@ -10,6 +11,8 @@ from pathlib import Path
 from typing import Literal
 
 import httpx
+
+from kwamz_pipeline.net import USER_AGENT
 
 MIRROR = "https://data.metabrainz.org/pub/musicbrainz/listenbrainz"
 DUMP_DIRS = {"full": "fullexport", "incremental": "incremental"}
@@ -195,3 +198,133 @@ def _sha256(path: Path) -> str:
         while chunk := f.read(_CHUNK):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+class SlowConnection(Exception):
+    """A range request ran far below the expected speed; retry it on a new connection."""
+
+
+# The mirror hands out connections of wildly different speed: measured 2026-11-30, four
+# parallel requests got 2.9, 2.3, 0.03 and 0.03 MB/s, and Python's HTTP/1.1 client
+# ~0.03 MB/s throughout. So pieces are fetched with curl (HTTP/2, a new connection per
+# segment), and a segment below MIN_BYTES_PER_S for _SLOW_S seconds is dropped and
+# fetched again on a fresh connection, until it lands on a fast one.
+MIN_BYTES_PER_S = 500_000
+_SLOW_S = 5
+_SLOW_RETRIES = 40
+_CURL_SLOW = 28  # curl's exit code for "operation too slow / timed out"
+_BUSY_WAIT_S = 5
+
+type Fetch = Callable[[str, int, int, Path], None]
+
+
+def curl_fetch(url: str, start: int, end: int, dest: Path) -> None:
+    """Fetch bytes [start, end) of `url` into `dest` with curl; SlowConnection if too slow."""
+    result = subprocess.run(  # noqa: S603 - fixed argv, no shell
+        [
+            "curl",
+            "--silent",
+            "--show-error",
+            "--fail",
+            "--http2",
+            "--user-agent",
+            USER_AGENT,
+            "--range",
+            f"{start}-{end - 1}",
+            "--speed-limit",
+            str(MIN_BYTES_PER_S),
+            "--speed-time",
+            str(_SLOW_S),
+            "--connect-timeout",
+            "20",
+            "--output",
+            str(dest),
+            url,
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if result.returncode == _CURL_SLOW:
+        raise SlowConnection(result.stderr.strip())
+    if result.returncode in (22, 56) and "404" in result.stderr:
+        raise FileNotFoundError(f"{url} is gone (404)")
+    if result.returncode in (22, 56) and "503" in result.stderr:
+        time.sleep(_BUSY_WAIT_S)  # too many connections from here: back off, then retry
+        raise SlowConnection("mirror busy (503)")
+    if result.returncode != 0:
+        raise OSError(f"curl failed ({result.returncode}): {result.stderr.strip()}")
+    if dest.stat().st_size != end - start:
+        raise ValueError(f"short range response for bytes {start}-{end - 1}")
+
+
+def httpx_fetch(client: httpx.Client) -> Fetch:
+    """The same over httpx (no slow-connection handling): tests and machines without curl."""
+
+    def fetch(url: str, start: int, end: int, dest: Path) -> None:
+        try:
+            dest.write_bytes(_get_range(client, url, start, end))
+        except httpx.HTTPStatusError as error:
+            if error.response.status_code == 404:
+                raise FileNotFoundError(f"{url} is gone (404)") from error
+            raise
+
+    return fetch
+
+
+def download_range(
+    fetch: Fetch,
+    url: str,
+    start: int,
+    end: int,
+    dest: Path,
+    *,
+    connections: int = 4,
+    segment_bytes: int = 8 << 20,
+    retries: int = 5,
+) -> Path:
+    """Download bytes [start, end) of `url` into `dest`, over parallel range requests.
+
+    Used for one member of an uncompressed tar (a piece of the spark dump), so not
+    resumable on its own: a piece is a few hundred MB and is simply fetched again. A
+    segment that `fetch` finds too slow is fetched again (up to 40 times, apart from the
+    `retries` for errors). FileNotFoundError if the file is gone from the server.
+    """
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    size = end - start
+    segments = [(s, min(s + segment_bytes, end)) for s in range(start, end, segment_bytes)]
+    with dest.open("wb") as out:
+        out.truncate(size)
+    lock = threading.Lock()
+
+    def one(segment: tuple[int, int]) -> None:
+        seg_start, seg_end = segment
+        part = dest.with_name(f"{dest.name}.{seg_start}")
+        attempt = slow = 0
+        try:
+            while True:
+                try:
+                    fetch(url, seg_start, seg_end, part)
+                    break
+                except SlowConnection:
+                    slow += 1
+                    if slow > _SLOW_RETRIES:
+                        raise
+                except FileNotFoundError:
+                    raise  # a missing file won't come back
+                except (httpx.HTTPError, OSError, ValueError):
+                    if attempt == retries:
+                        raise
+                    time.sleep(min(2**attempt, 30))
+                    attempt += 1
+            data = part.read_bytes()
+            with lock, dest.open("r+b") as out:
+                out.seek(seg_start - start)
+                out.write(data)
+        finally:
+            part.unlink(missing_ok=True)
+
+    with ThreadPoolExecutor(max_workers=max(1, connections)) as pool:
+        for future in [pool.submit(one, s) for s in segments]:
+            future.result()
+    return dest

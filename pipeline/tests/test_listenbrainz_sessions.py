@@ -8,8 +8,9 @@ import pyarrow.dataset as ds
 import pyarrow.parquet as pq
 import pytest
 
-from kwamz_pipeline.listenbrainz.listens import Listen, Window, iter_listens
-from kwamz_pipeline.listenbrainz.run import process_dump
+from kwamz_pipeline.listenbrainz import listens as listens_module
+from kwamz_pipeline.listenbrainz.listens import Listen, NothingUsable, Window, iter_listens
+from kwamz_pipeline.listenbrainz.run import TooFewKept, process_dump
 from kwamz_pipeline.listenbrainz.sessions import (
     SESSIONS_SCHEMA,
     UserHasher,
@@ -23,8 +24,10 @@ from kwamz_pipeline.testing.listenbrainz_dump import (
     USER_KEY,
     WINDOW_END,
     WINDOW_START,
+    listens_file,
     rec,
     ts,
+    write_dump,
 )
 
 WINDOW = Window(WINDOW_START, WINDOW_END)
@@ -185,7 +188,13 @@ def test_process_dump_reports_uploads_and_deletes_the_dump(
 ) -> None:
     uploader = FakeUploader()
     report = process_dump(
-        fixture_dump, tmp_path / "out", WINDOW, user_key=USER_KEY, uploader=uploader, buckets=4
+        fixture_dump,
+        tmp_path / "out",
+        WINDOW,
+        user_key=USER_KEY,
+        uploader=uploader,
+        buckets=4,
+        min_kept=0.4,
     )
 
     assert (
@@ -212,7 +221,13 @@ def test_process_dump_reports_uploads_and_deletes_the_dump(
 
 def test_dump_is_kept_when_asked_or_when_upload_fails(fixture_dump: Path, tmp_path: Path) -> None:
     process_dump(
-        fixture_dump, tmp_path / "a", WINDOW, user_key=USER_KEY, uploader=None, delete_dump=False
+        fixture_dump,
+        tmp_path / "a",
+        WINDOW,
+        user_key=USER_KEY,
+        uploader=None,
+        delete_dump=False,
+        min_kept=0,
     )
     assert fixture_dump.exists()
 
@@ -221,5 +236,39 @@ def test_dump_is_kept_when_asked_or_when_upload_fails(fixture_dump: Path, tmp_pa
             raise ConnectionError("R2 down")
 
     with pytest.raises(ConnectionError):
-        process_dump(fixture_dump, tmp_path / "b", WINDOW, user_key=USER_KEY, uploader=Broken())
+        process_dump(
+            fixture_dump, tmp_path / "b", WINDOW, user_key=USER_KEY, uploader=Broken(), min_kept=0
+        )
     assert fixture_dump.exists()
+
+
+def test_a_run_that_keeps_too_little_uploads_and_deletes_nothing(
+    fixture_dump: Path, tmp_path: Path
+) -> None:
+    uploads: list[str] = []
+
+    class Recorder:
+        def upload(self, path: Path, key: str) -> None:
+            uploads.append(key)
+
+    with pytest.raises(TooFewKept, match="45.0% of 20 lines"):
+        process_dump(fixture_dump, tmp_path / "out", WINDOW, user_key=USER_KEY, uploader=Recorder())
+
+    assert fixture_dump.exists()
+    assert uploads == []
+    report = json.loads(next((tmp_path / "out").rglob("report.json")).read_text())
+    assert report["listens_kept"] == 9
+
+
+def test_a_dump_with_nothing_usable_stops_early(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(listens_module, "EARLY_CHECK_LINES", 3)
+    lines = [
+        {"user_id": 1, "timestamp": 1_700_000_000 + i, "track_metadata": {"track_name": "t"}}
+        for i in range(5)
+    ]
+    dump = write_dump(tmp_path / "d.tar.zst", {"listens/2023/11.listens": listens_file(lines)})
+
+    with pytest.raises(NothingUsable):
+        list(iter_listens(dump, Window(datetime(2023, 1, 1, tzinfo=UTC), WINDOW_END)))
