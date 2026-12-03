@@ -22,9 +22,8 @@ import { useEvents } from "../events/context";
 import { usePlayer, usePlayerState } from "../player/context";
 import { PlayerUnavailable } from "../player/types";
 
-// The seed opens every radio (shown once, above the radios), so each radio is judged on
-// the 19 new songs after it.
-export const SONGS_PER_RADIO = 19;
+// 20 new songs per radio to judge; the seed is shown once above the radios, not counted.
+export const SONGS_PER_RADIO = 20;
 
 export const TEST_MODE = {
   title: "Test mode",
