@@ -14,10 +14,10 @@ function check(overrides: Partial<RadioCheck> = {}): RadioCheck {
   return {
     id: CHECK_ID,
     seed_song: seed,
-    songs_per_radio: 19,
+    songs_per_radio: 20,
     radios: [
-      { label: "Radio 1", tracks: [shared, onlyOne], short_by: 17 },
-      { label: "Radio 2", tracks: [onlyTwo, shared], short_by: 17 },
+      { label: "Radio 1", tracks: [shared, onlyOne], short_by: 18 },
+      { label: "Radio 2", tracks: [onlyTwo, shared], short_by: 18 },
     ],
     votes: {},
     ...overrides,
@@ -50,12 +50,12 @@ test("it opens with the test-mode notice, which OK dismisses", async () => {
   expect(screen.queryByText(TEST_MODE.title)).toBeNull();
 });
 
-test("picking a seed asks for 19 new songs a radio (the seed is the 20th) and shows the blind radios", async () => {
+test("picking a seed asks for 20 new songs a radio, not counting the seed and shows the blind radios", async () => {
   const { api } = await startCheck();
 
   const create = api.requests.find((r) => r.method === "POST")!;
-  expect(await create.json()).toEqual({ seed_song_id: seed.id, songs_per_radio: 19 });
-  expect(screen.getByText("Radio 2 · found 2 of 19")).toBeTruthy();
+  expect(await create.json()).toEqual({ seed_song_id: seed.id, songs_per_radio: 20 });
+  expect(screen.getByText("Radio 2 · found 2 of 20")).toBeTruthy();
   // more than one radio: explain that songs can repeat
   expect(screen.getByText(REPEATS.title)).toBeTruthy();
   await fireEvent.press(screen.getByTestId("repeats-ok"));
@@ -110,7 +110,7 @@ test("tapping a song plays just that song, and nothing is logged as listening", 
 test("with a single radio there is nothing to repeat, so no repeats notice", async () => {
   await startCheck({
     "POST /dev/radio-checks": () =>
-      json(check({ radios: [{ label: "Radio 1", tracks: [shared], short_by: 18 }] }), 201),
+      json(check({ radios: [{ label: "Radio 1", tracks: [shared], short_by: 19 }] }), 201),
   });
 
   expect(screen.queryByText(REPEATS.title)).toBeNull();
