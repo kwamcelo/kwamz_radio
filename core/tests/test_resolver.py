@@ -614,6 +614,41 @@ def test_musicbrainz_is_limited_to_one_request_per_second() -> None:
     assert fake_time.sleeps == [0.75, 1.0]
 
 
+def test_a_merged_recording_is_followed_to_the_surviving_one(conn: psycopg.Connection) -> None:
+    old = UUID("ee539458-1b54-4cef-9a9a-95186094465a")
+    fake_time = FakeTime()
+    moved = httpx.Response(
+        301, headers={"Location": f"/ws/2/recording/{MBID}?inc=isrcs%2Bartist-credits&fmt=json"}
+    )
+    web = FakeWeb(
+        {f"musicbrainz.org/ws/2/recording/{old}": moved, MB: fixture("musicbrainz_recording")}
+    )
+    mb = MusicBrainzClient(
+        httpx.Client(base_url=MUSICBRAINZ_BASE, transport=httpx.MockTransport(web.handler)),
+        limiter=RateLimiter(1.0, clock=fake_time.clock, sleep=fake_time.sleep),
+        sleep=fake_time.sleep,
+    )
+
+    recording = mb.recording(old)
+
+    assert recording is not None and recording.mbid == MBID  # the surviving recording
+    assert recording.isrcs == ["GBAYE1900123", "USXYZ1900456"]
+    redirected = web.hits(MB)[0]
+    assert redirected.url.params["inc"] == "isrcs+artist-credits"
+    assert fake_time.sleeps == [1.0]  # the second hop waited its turn too
+
+
+def test_a_redirect_off_musicbrainz_is_not_followed() -> None:
+    web = FakeWeb({MB: httpx.Response(302, headers={"Location": "https://example.org/x"})})
+    mb = MusicBrainzClient(
+        httpx.Client(base_url=MUSICBRAINZ_BASE, transport=httpx.MockTransport(web.handler)),
+        limiter=RateLimiter(1.0, clock=FakeTime().clock, sleep=FakeTime().sleep),
+    )
+    with pytest.raises(MetadataUnavailable, match="redirected off"):
+        mb.recording(MBID)
+    assert len(web.requests) == 1
+
+
 def test_rate_limited_responses_are_retried() -> None:
     fake_time = FakeTime()
     web = FakeWeb(
