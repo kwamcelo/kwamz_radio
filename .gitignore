@@ -18,3 +18,8 @@ dist/
 # Generated native projects (Expo prebuild); local modules keep their ios/ sources
 /app/ios/
 /app/android/
+
+# Personal Apple Music data export (Apple Media Services): never committed
+Apple Music Activity/
+Apple Media Services information*/
+Apple_Media_Services/

@@ -17,7 +17,8 @@ router = make_router("radios")
 
 @router.post("/radios", status_code=status.HTTP_201_CREATED)
 def create_radio(request: Request, conn: Conn, user_id: UserId, body: CreateRadio) -> Radio:
-    """Generate a frozen radio of exactly 20 tracks from one seed song."""
+    """Generate a frozen radio of exactly 20 tracks from one seed song. A new radio starts
+    with the seed itself, then 19 new songs; a continuation is 20 new songs."""
     generator: RadioGenerator | None = request.app.state.generator
     if generator is None:
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE, "No radio generator configured")
@@ -26,14 +27,17 @@ def create_radio(request: Request, conn: Conn, user_id: UserId, body: CreateRadi
     if seed is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Seed song not found")
 
-    exclude = {seed.id} | _banned(conn, user_id)
+    exclude = {seed.id} | banned_songs(conn, user_id)
     if body.parent_radio_id is not None:
         if not _owns_radio(conn, user_id, body.parent_radio_id):
             raise HTTPException(status.HTTP_404_NOT_FOUND, "Parent radio not found")
         exclude |= _tracks_in_chain(conn, body.parent_radio_id)
 
-    result = generator.generate(user_id, seed, n=RADIO_LENGTH, exclude=frozenset(exclude))
-    _check_result(result, exclude)
+    starts_with_seed = body.parent_radio_id is None
+    n = RADIO_LENGTH - 1 if starts_with_seed else RADIO_LENGTH
+    result = generator.generate(user_id, seed, n=n, exclude=frozenset(exclude))
+    _check_result(result, exclude, n)
+    tracks = [seed.id, *result.tracks] if starts_with_seed else result.tracks
 
     row = conn.execute(
         "insert into radios (user_id, seed_song_id, parent_radio_id, model_version,"
@@ -45,7 +49,7 @@ def create_radio(request: Request, conn: Conn, user_id: UserId, body: CreateRadi
     with conn.cursor() as cur:
         cur.executemany(
             "insert into radio_tracks (radio_id, position, song_id) values (%s, %s, %s)",
-            [(radio_id, i, song_id) for i, song_id in enumerate(result.tracks)],
+            [(radio_id, i, song_id) for i, song_id in enumerate(tracks)],
         )
     return _load_radios(conn, user_id, radio_id=radio_id)[0]
 
@@ -66,20 +70,20 @@ def get_radio(conn: Conn, user_id: UserId, radio_id: UUID) -> Radio:
     return radios[0]
 
 
-def _check_result(result: RadioResult, exclude: set[SongId]) -> None:
+def _check_result(result: RadioResult, exclude: set[SongId], n: int) -> None:
     """Radios always have exactly RADIO_LENGTH tracks; a generator bug must never produce
     a broken radio."""
     tracks = result.tracks
-    if len(tracks) > RADIO_LENGTH or len(set(tracks)) != len(tracks) or exclude & set(tracks):
+    if len(tracks) > n or len(set(tracks)) != len(tracks) or exclude & set(tracks):
         raise RuntimeError(f"generator {result.model_version} returned an invalid radio")
-    if len(tracks) < RADIO_LENGTH:
+    if len(tracks) < n:
         raise HTTPException(
             status.HTTP_503_SERVICE_UNAVAILABLE,
             f"Could not find {RADIO_LENGTH} songs for this radio",
         )
 
 
-def _banned(conn: psycopg.Connection, user_id: UUID) -> set[SongId]:
+def banned_songs(conn: psycopg.Connection, user_id: UUID) -> set[SongId]:
     rows = conn.execute("select song_id from bans where user_id = %s", (user_id,)).fetchall()
     return {r[0] for r in rows}
 

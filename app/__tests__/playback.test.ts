@@ -232,3 +232,21 @@ test("an unbanned song plays normally again", () => {
   expect(player.next).not.toHaveBeenCalled();
   expect(types()).toEqual(["play_start"]);
 });
+
+test("after untrack, even songs from the last radio play without being logged", () => {
+  const { player, tracker, radio, songs, play, startSong, types } = setup();
+  tracker.begin(radio);
+  tracker.loaded(songs, songs);
+  player.emit({ type: "status", status: "playing" });
+  startSong(0);
+  play(5_000);
+
+  tracker.untrack(); // e.g. a radio check takes over the player
+  const before = types();
+  startSong(1);
+  play(PROGRESS_EVERY_MS * 2);
+
+  expect(before.slice(-1)).toEqual(["skip"]); // the radio's song ended when it was replaced
+  expect(types()).toEqual(before);
+  tracker.stop();
+});

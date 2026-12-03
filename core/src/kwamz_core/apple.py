@@ -22,7 +22,12 @@ MUSIC_GENRE_ID = "34"  # the umbrella "Music" genre every song has
 
 
 class AppleMusicUnavailable(Exception):
-    """Apple Music is not configured or did not answer."""
+    """Apple Music is not configured or did not answer. `status` is the HTTP status when
+    Apple answered with an error (e.g. 429 when rate-limited), else None."""
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 class DeveloperTokenProvider:
@@ -132,6 +137,8 @@ class AppleMusicClient:
             )
             response.raise_for_status()
             return response.json()
+        except httpx.HTTPStatusError as exc:
+            raise AppleMusicUnavailable(str(exc), exc.response.status_code) from exc
         except (httpx.HTTPError, ValueError) as exc:
             raise AppleMusicUnavailable(str(exc)) from exc
 

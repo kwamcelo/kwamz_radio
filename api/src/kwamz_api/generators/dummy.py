@@ -44,9 +44,12 @@ def title_key(title: str) -> str:
 class DummyGenerator:
     version = VERSION
 
-    def __init__(self, deps: GeneratorDeps) -> None:
+    def __init__(self, deps: GeneratorDeps, *, charts: bool = True) -> None:
+        """`charts=False` leaves out the genre and overall charts (item2vec's fill: a
+        discovery radio shouldn't top up with what everyone plays)."""
         self._pool = deps.pool
         self._catalog = deps.catalog
+        self._charts = charts
 
     def generate(
         self,
@@ -100,6 +103,8 @@ class DummyGenerator:
             similar = self._call(lambda a=artist_id: catalog.similar_artists(a), [])
             for other in similar[:SIMILAR_ARTISTS]:
                 yield self._call(lambda o=other: catalog.artist_top_songs(o), [])
+        if not self._charts:
+            return
         for genre_id in [*context.genre_ids[:1], None]:
             for page in range(CHART_PAGES):
                 songs = self._call(

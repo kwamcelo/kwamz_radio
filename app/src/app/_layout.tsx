@@ -34,6 +34,8 @@ export default function RootLayout() {
         <Stack.Screen name="index" />
         <Stack.Screen name="radio/[id]" />
         <Stack.Screen name="radios" />
+        {/* Dev builds only: the API side needs DEV_TOOLS=1 too. */}
+        <Stack.Screen name="dev/radio-check" />
       </Stack.Protected>
       <Stack.Protected guard={!signedIn}>
         <Stack.Screen name="sign-in" />

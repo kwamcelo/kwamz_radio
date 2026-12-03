@@ -245,3 +245,36 @@ def test_load_generator_from_config(pool: ConnectionPool) -> None:
     assert load_generator("", deps) is None
     with pytest.raises(ValueError, match="RADIO_GENERATOR"):
         load_generator("no-such-generator", deps)
+
+
+# --- no charts in a discovery radio's fill ---------------------------------------------
+
+
+def test_without_charts_the_dummy_never_asks_for_them(
+    db: psycopg.Connection, pool: ConnectionPool, artist: str
+) -> None:
+    catalog = FakeCatalog(
+        search=songs("Own", artist, 3),
+        context=SongContext(artist_ids=["art1"], genre_ids=["g1"]),
+        charts={"g1": songs("Genre", "Genre Artist", 5), None: songs("Chart", "Chart Artist", 50)},
+    )
+    seed = make_seed(db, artist, apple_id=f"seed{uuid.uuid4().hex[:8]}")
+    result = DummyGenerator(GeneratorDeps(pool=pool, catalog=catalog), charts=False).generate(
+        uuid.uuid4(), seed
+    )
+
+    assert not [c for c in catalog.calls if c[0] == "chart_songs"]
+    assert len(result.tracks) == 20  # filled from songs already known instead
+
+
+def test_item2vec_fills_without_charts(
+    db: psycopg.Connection, pool: ConnectionPool, artist: str
+) -> None:
+    from kwamz_api.generators.item2vec import Item2VecGenerator
+
+    catalog = FakeCatalog(charts={None: songs("Chart", "Chart Artist", 50)})
+    seed = make_seed(db, artist, apple_id=f"seed{uuid.uuid4().hex[:8]}")  # no vector anywhere
+    Item2VecGenerator(GeneratorDeps(pool=pool, catalog=catalog)).generate(uuid.uuid4(), seed)
+
+    assert ("song_context", seed.apple_id) in catalog.calls
+    assert not [c for c in catalog.calls if c[0] == "chart_songs"]

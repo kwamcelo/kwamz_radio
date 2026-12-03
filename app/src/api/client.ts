@@ -8,6 +8,7 @@ export type Song = components["schemas"]["Song"];
 export type Radio = components["schemas"]["Radio"];
 export type EventIn = components["schemas"]["EventIn"];
 export type Me = components["schemas"]["Me"];
+export type RadioCheck = components["schemas"]["RadioCheck"];
 
 export function createApiClient(
   baseUrl: string,

@@ -22,6 +22,64 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/dev/radio-checks": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Create Radio Check
+         * @description One blind radio per method from this seed. Radios that can't find enough songs
+         *     come back short (`short_by`), never topped up.
+         */
+        post: operations["create_radio_check"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/dev/radio-checks/{check_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Get Radio Check */
+        get: operations["get_radio_check"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/dev/radio-checks/{check_id}/votes/{song_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        /**
+         * Vote Radio Check
+         * @description Similar to the seed, yes or no. Counts for every radio the song is in.
+         */
+        put: operations["vote_radio_check"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/events": {
         parameters: {
             query?: never;
@@ -155,7 +213,8 @@ export interface paths {
         put?: never;
         /**
          * Create Radio
-         * @description Generate a frozen radio of exactly 20 tracks from one seed song.
+         * @description Generate a frozen radio of exactly 20 tracks from one seed song. A new radio starts
+         *     with the seed itself, then 19 new songs; a continuation is 20 new songs.
          */
         post: operations["create_radio"];
         delete?: never;
@@ -219,6 +278,21 @@ export interface components {
              */
             file: string;
         };
+        /** CheckRadio */
+        CheckRadio: {
+            /**
+             * Label
+             * @description "Radio 1", "Radio 2", ...: which method made it is hidden.
+             */
+            label: string;
+            /**
+             * Short By
+             * @description How many songs this radio couldn't find.
+             */
+            short_by: number;
+            /** Tracks */
+            tracks: components["schemas"]["Song"][];
+        };
         /** CreateRadio */
         CreateRadio: {
             /**
@@ -227,6 +301,15 @@ export interface components {
              */
             parent_radio_id?: string | null;
             seed_song_id: components["schemas"]["SongId"];
+        };
+        /** CreateRadioCheck */
+        CreateRadioCheck: {
+            seed_song_id: components["schemas"]["SongId"];
+            /**
+             * Songs Per Radio
+             * @default 19
+             */
+            songs_per_radio: number;
         };
         /** EventBatchResult */
         EventBatchResult: {
@@ -376,6 +459,29 @@ export interface components {
             /** Tracks */
             tracks: components["schemas"]["RadioTrack"][];
         };
+        /**
+         * RadioCheck
+         * @description A blind comparison of radio methods from one seed (dev tools only).
+         */
+        RadioCheck: {
+            /**
+             * Id
+             * Format: uuid
+             */
+            id: string;
+            /** Radios */
+            radios: components["schemas"]["CheckRadio"][];
+            seed_song: components["schemas"]["Song"];
+            /** Songs Per Radio */
+            songs_per_radio: number;
+            /**
+             * Votes
+             * @description Similar to the seed, per song; one vote counts in every radio with it.
+             */
+            votes: {
+                [key: string]: boolean;
+            };
+        };
         RadioPosition: number;
         /** RadioTrack */
         RadioTrack: {
@@ -439,6 +545,11 @@ export interface components {
             /** Error Type */
             type: string;
         };
+        /** Vote */
+        Vote: {
+            /** Similar */
+            similar: boolean;
+        };
     };
     responses: never;
     parameters: never;
@@ -494,6 +605,106 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    create_radio_check: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CreateRadioCheck"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RadioCheck"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    get_radio_check: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                check_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RadioCheck"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    vote_radio_check: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                check_id: string;
+                song_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["Vote"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["RadioCheck"];
+                };
             };
             /** @description Validation Error */
             422: {

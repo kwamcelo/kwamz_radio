@@ -99,6 +99,20 @@ export class PlaybackTracker {
     return this.banned.has(songId);
   }
 
+  /**
+   * What plays next isn't from a radio (a radio check): finish the song that was playing
+   * and log nothing until the next `begin`.
+   */
+  untrack(): void {
+    if (this.current) this.finish(this.current);
+    this.current = null;
+    this.skipRequested = false;
+    this.pendingPause = null;
+    this.places = new Map();
+    this.songs = new Map();
+    this.banned = new Set();
+  }
+
   /** Stop listening altogether (sign-out). */
   stop(): void {
     if (this.current) this.finish(this.current);

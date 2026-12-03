@@ -1,27 +1,32 @@
 """Item2VecGenerator: nearest neighbours of the seed in item2vec space, re-ranked by hand.
 
-1. Query vector. The seed's own embedding ("direct"). Without one, in order:
-   - "fallback_artist": the mean of the seed artist's known songs;
+1. Query vector. The seed's own ("direct"): from `songs.embedding`, or with the local
+   index (ITEM2VEC_INDEX_DIR) the model song with the seed's MBID, Apple ID or ISRC (an
+   Apple-only seed is linked to that MBID on the way). Without one, in order:
+   - "fallback_artist": the mean of the seed artist's songs;
    - "fallback_similar_artist": the mean over the seed artist's most similar artists
      (`similar_artists`) of each artist's mean song;
    - "fallback_genre": the artists sharing the most MusicBrainz tags with the seed artist
-     (`artists.mb_tags`), or, if the seed artist has no tags, the songs sharing the most
-     Apple genres with the seed (`songs.genres`), averaged the same way.
-2. Candidates: the ~500 nearest playable songs to that vector (pgvector, cosine), never
-   the seed, banned or otherwise excluded songs.
+     (`artists.mb_tags`), else the songs sharing the most Apple genres with the seed.
+   None of these ranks by popularity (see `neighbours`).
+2. Candidates: the ~500 nearest playable songs to that vector (~2,000 if those can't fill
+   the radio), never the seed, banned or otherwise excluded songs. With the local index
+   they come from every song the model knows, and only the picks get a `songs` row.
 3. Re-ranking: seed similarity + the user's like/ban affinity for the artist + a small
    discovery bonus for less-played songs that still fit, then picked greedily so no
    artist appears twice within `artist_spacing` slots.
 
 If that cannot fill the radio (no embedding anywhere near the seed, or too few
-candidates), the rest comes from the DummyGenerator, so a radio never runs short.
+candidates), the rest comes from the DummyGenerator without its chart sources, so a
+radio never runs short and never fills up with hits.
 Weights and sizes come from ITEM2VEC_* settings (see Item2VecSettings).
 """
 
 import logging
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass
+from functools import cache
+from pathlib import Path
 from uuid import UUID
 
 import psycopg
@@ -29,20 +34,26 @@ from psycopg_pool import ConnectionPool
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from kwamz_api.generators.dummy import DummyGenerator, title_key
-from kwamz_core.embeddings import active_model
+from kwamz_api.generators.neighbours import (
+    NO_MODEL,
+    Candidate,
+    Fallbacks,
+    LocalNeighbours,
+    Neighbours,
+    PgNeighbours,
+)
 from kwamz_core.radio import RADIO_LENGTH, GeneratorDeps, RadioGenerator, RadioResult, SeedStrategy
+from kwamz_core.song_index import SongIndex
 from kwamz_core.songs import Song, SongId, get_songs
 
 log = logging.getLogger(__name__)
 
-RERANKER_VERSION = "hw1"
-NO_MODEL = "item2vec-none"
-# pgvector caps hnsw.ef_search at 1000.
-MAX_EF_SEARCH = 1000
+# hw2: fallbacks and the fill no longer rank by popularity.
+RERANKER_VERSION = "hw2"
 # How many more songs than missing to ask the dummy for, so the fill can be spaced out.
 FILL_FACTOR = 3
-# Apple adds "Music" to every song's genres; it says nothing about the song.
-GENERIC_GENRES = frozenset({"music"})
+
+__all__ = ["Candidate", "Item2VecGenerator", "Item2VecSettings", "novelty", "rerank"]
 
 
 class Item2VecSettings(BaseSettings):
@@ -50,7 +61,13 @@ class Item2VecSettings(BaseSettings):
 
     model_config = SettingsConfigDict(env_prefix="ITEM2VEC_", env_file=".env", extra="ignore")
 
+    # The local song index folder (`python -m kwamz_ml.item2vec index`), e.g.
+    # data/item2vec-index/item2vec-2026-12-02. Unset: neighbours come from songs.embedding.
+    index_dir: Path | None = None
+
     candidates: int = 500
+    # When `candidates` can't fill the radio, look this far down before giving up.
+    widen_to: int = 2000
     similarity_weight: float = 1.0
     # Per artist: (likes + library_add_weight x adds - bans) / (same, all positive, + 1).
     affinity_weight: float = 0.2
@@ -63,15 +80,6 @@ class Item2VecSettings(BaseSettings):
     # Fallback query vectors are averaged over at most this many artists / songs.
     fallback_artists: int = 10
     fallback_songs: int = 50
-
-
-@dataclass(frozen=True)
-class Candidate:
-    id: SongId
-    title: str
-    artist: str
-    similarity: float  # cosine similarity to the query vector, in [-1, 1]
-    listen_count: int
 
 
 def artist_key(artist: str) -> str:
@@ -133,24 +141,37 @@ def space_out(seed: Song, ranked: Sequence[Candidate], spacing: int, n: int) -> 
     return picked
 
 
+@cache
+def _load_index(folder: Path) -> SongIndex:
+    """Once per process: the index takes a few seconds and ~1.5 GB to load."""
+    index = SongIndex.load(folder)
+    log.info("song index %s: %d songs, %d playable", index.version, len(index), index.playable)
+    return index
+
+
+def neighbours_from(settings: Item2VecSettings) -> Neighbours:
+    if settings.index_dir is not None:
+        return LocalNeighbours(_load_index(settings.index_dir.resolve()))
+    return PgNeighbours()
+
+
 class Item2VecGenerator:
     def __init__(
         self,
         deps: GeneratorDeps,
         settings: Item2VecSettings | None = None,
         fill: RadioGenerator | None = None,
+        neighbours: Neighbours | None = None,
     ) -> None:
         self._pool: ConnectionPool = deps.pool
         self._settings = settings or Item2VecSettings()
-        self._fill = fill or DummyGenerator(deps)
-        # The active item2vec model plus the re-ranker, e.g. 'item2vec-2026-11-25+hw1'.
-        # Read from model_versions on every generate (a publish switches it while the API
-        # runs), so it names the model behind the latest radio.
+        # Charts are what everyone plays: never the way to fill a discovery radio.
+        self._fill = fill or DummyGenerator(deps, charts=False)
+        self._neighbours = neighbours or neighbours_from(self._settings)
+        # The item2vec model plus the re-ranker, e.g. 'item2vec-2026-11-25+hw2'. Read on
+        # every generate (a publish switches the active model while the API runs), so it
+        # names the model behind the latest radio.
         self.version = f"{NO_MODEL}+{RERANKER_VERSION}"
-
-    @staticmethod
-    def _version(conn: psycopg.Connection) -> str:
-        return f"{active_model(conn) or NO_MODEL}+{RERANKER_VERSION}"
 
     def generate(
         self,
@@ -161,15 +182,26 @@ class Item2VecGenerator:
     ) -> RadioResult:
         strategy: SeedStrategy | None = None
         picked: list[Candidate] = []
+        s = self._settings
+        exclude = exclude | {seed.id}
         with self._pool.connection() as conn:
-            self.version = version = self._version(conn)
-            found = self._query_vector(conn, seed)
+            version = f"{self._neighbours.model_version(conn)}+{RERANKER_VERSION}"
+            self.version = version
+            found = self._neighbours.query_vector(
+                conn, seed, Fallbacks(s.fallback_artists, s.fallback_songs)
+            )
             if found is not None:
                 strategy, vector = found
-                candidates = self._candidates(conn, vector, exclude | {seed.id})
-                ranked = rerank(seed, candidates, self._affinity(conn, user_id), self._settings, n)
+                affinity = self._affinity(conn, user_id)
+                candidates = self._neighbours.nearest(conn, vector, exclude, s.candidates)
+                ranked = rerank(seed, candidates, affinity, s, n)
+                if len(ranked) < n and s.widen_to > s.candidates:
+                    # Too few close songs left (bans, a strict method): look further down.
+                    candidates = self._neighbours.nearest(conn, vector, exclude, s.widen_to)
+                    ranked = rerank(seed, candidates, affinity, s, n)
                 by_id = {c.id: c for c in candidates}
-                picked = [by_id[i] for i in ranked]
+                picked = self._neighbours.store(conn, [by_id[i] for i in ranked])
+                picked = _unique(picked, exclude)
         tracks = [c.id for c in picked]
         if len(tracks) < n:
             tracks = self._fill_up(user_id, seed, n, exclude, picked)
@@ -190,12 +222,12 @@ class Item2VecGenerator:
         """The item2vec picks first, then dummy songs, spaced out by artist like the rest.
 
         The dummy is asked for FILL_FACTOR times the missing songs: it returns the seed
-        artist's songs first, and the extra ones (similar artists, charts) are what lets
-        spacing mix them in instead of ending the radio on a block of one artist."""
+        artist's songs first, and the extra ones (similar artists) are what lets spacing
+        mix them in instead of ending the radio on a block of one artist."""
         missing = n - len(picked)
         log.info("item2vec found %d of %d songs; filling from the dummy", len(picked), n)
         more = self._fill.generate(
-            user_id, seed, missing * FILL_FACTOR, exclude | {seed.id} | {c.id for c in picked}
+            user_id, seed, missing * FILL_FACTOR, exclude | {c.id for c in picked}
         )
         with self._pool.connection() as conn:
             songs = get_songs(conn, more.tracks)
@@ -204,109 +236,6 @@ class Item2VecGenerator:
         ]
         spaced = space_out(seed, [*picked, *extra], self._settings.artist_spacing, n)
         return [c.id for c in spaced]
-
-    # --- query vector ----------------------------------------------------------------
-
-    def _query_vector(
-        self, conn: psycopg.Connection, seed: Song
-    ) -> tuple[SeedStrategy, str] | None:
-        """The first strategy that yields a vector, as pgvector text."""
-        s = self._settings
-        direct = _scalar(
-            conn,
-            "select embedding::text from songs where id = %s and embedding is not null",
-            (seed.id,),
-        )
-        if direct:
-            return "direct", direct
-
-        artist_mbid = seed.artist_mbid or _artist_mbid(conn, seed.artist)
-        same_artist = _scalar(
-            conn,
-            "select avg(embedding)::text from songs"
-            " where embedding is not null and id <> %s"
-            "   and (artist_mbid = %s or lower(artist) = lower(%s))",
-            (seed.id, artist_mbid, seed.artist),
-        )
-        if same_artist:
-            return "fallback_artist", same_artist
-
-        if artist_mbid is not None:
-            similar = _scalar(
-                conn,
-                "select avg(m)::text from ("
-                "  select avg(s.embedding) as m from similar_artists sa"
-                "  join songs s on s.artist_mbid = sa.similar_artist_mbid"
-                "  where sa.artist_mbid = %s and s.embedding is not null"
-                "  group by sa.similar_artist_mbid"
-                "  order by min(sa.rank), sa.similar_artist_mbid limit %s"
-                ") x",
-                (artist_mbid, s.fallback_artists),
-            )
-            if similar:
-                return "fallback_similar_artist", similar
-
-            by_tags = _scalar(
-                conn,
-                "with seed as (select mb_tags from artists where mbid = %s)"
-                " select avg(m)::text from ("
-                "  select avg(s.embedding) as m from artists a"
-                "  join songs s on s.artist_mbid = a.mbid"
-                "  where a.mbid <> %s and s.embedding is not null"
-                "    and a.mb_tags && (select mb_tags from seed)"
-                "  group by a.mbid"
-                "  order by cardinality(array("
-                "    select unnest(a.mb_tags) intersect select unnest((select mb_tags from seed))"
-                "  )) desc, count(*) desc, a.mbid"
-                "  limit %s"
-                ") x",
-                (artist_mbid, artist_mbid, s.fallback_artists),
-            )
-            if by_tags:
-                return "fallback_genre", by_tags
-
-        genres = [g for g in seed.genres if g.casefold() not in GENERIC_GENRES]
-        if genres:
-            by_genre = _scalar(
-                conn,
-                "select avg(embedding)::text from ("
-                "  select embedding from songs"
-                "  where embedding is not null and id <> %s and genres && %s::text[]"
-                "  order by cardinality(array("
-                "    select unnest(genres) intersect select unnest(%s::text[])"
-                "  )) desc, listen_count desc, id"
-                "  limit %s"
-                ") x",
-                (seed.id, genres, genres, s.fallback_songs),
-            )
-            if by_genre:
-                return "fallback_genre", by_genre
-        return None
-
-    # --- candidates and affinity -----------------------------------------------------
-
-    def _candidates(
-        self, conn: psycopg.Connection, vector: str, exclude: frozenset[SongId]
-    ) -> list[Candidate]:
-        limit = self._settings.candidates
-        # Filters are applied while scanning the index (pgvector >= 0.8), so excluded and
-        # unplayable songs don't eat into the limit.
-        conn.execute(
-            "select set_config('hnsw.ef_search', %s, true),"
-            " set_config('hnsw.iterative_scan', 'relaxed_order', true)",
-            (str(min(max(limit, 40), MAX_EF_SEARCH)),),
-        )
-        rows = conn.execute(
-            "select id, title, artist, 1 - (embedding <=> %s::vector), listen_count"
-            " from songs"
-            " where embedding is not null"
-            "   and (apple_id is not null or youtube_video_id is not null)"
-            "   and id <> all(%s)"
-            " order by embedding <=> %s::vector"
-            " limit %s",
-            (vector, list(exclude), vector, limit),
-        ).fetchall()
-        return [Candidate(r[0], r[1], r[2], float(r[3]), r[4]) for r in rows]
 
     def _affinity(self, conn: psycopg.Connection, user_id: UUID) -> dict[str, float]:
         """Per artist: (positive - bans) / (positive + bans + 1), in (-1, 1), where
@@ -335,25 +264,16 @@ class Item2VecGenerator:
         }
 
 
-def _scalar(conn: psycopg.Connection, query: str, params: Sequence[object]) -> str | None:
-    row = conn.execute(query, params).fetchone()  # type: ignore[arg-type]
-    return row[0] if row else None
-
-
-def _artist_mbid(conn: psycopg.Connection, artist: str) -> UUID | None:
-    """For seeds without an artist MBID (e.g. Apple-only songs): a unique `artists` name
-    match, else the MBID most of that artist's known songs carry."""
-    rows = conn.execute(
-        "select mbid from artists where lower(name) = lower(%s) limit 2", (artist,)
-    ).fetchall()
-    if len(rows) == 1:
-        return rows[0][0]
-    row = conn.execute(
-        "select artist_mbid from songs where lower(artist) = lower(%s) and artist_mbid is not null"
-        " group by artist_mbid order by count(*) desc, artist_mbid limit 1",
-        (artist,),
-    ).fetchone()
-    return row[0] if row else None
+def _unique(picked: Sequence[Candidate], exclude: frozenset[SongId]) -> list[Candidate]:
+    """Stored picks can land on one `songs` row (MusicBrainz duplicates sharing an Apple
+    song) or on an excluded one: keep each row once, never an excluded one."""
+    seen: set[SongId] = set()
+    kept: list[Candidate] = []
+    for c in picked:
+        if c.id not in seen and c.id not in exclude:
+            seen.add(c.id)
+            kept.append(c)
+    return kept
 
 
 def build(deps: GeneratorDeps) -> Item2VecGenerator:

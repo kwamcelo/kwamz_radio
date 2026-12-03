@@ -1,4 +1,4 @@
-"""CLI: `uv run python -m kwamz_ml.item2vec {train,publish,resolve,coverage} ...`.
+"""CLI: `uv run python -m kwamz_ml.item2vec {train,publish,resolve,coverage,index} ...`.
 
 See README.md ("item2vec").
 """
@@ -16,9 +16,11 @@ from typing import TYPE_CHECKING
 import psycopg
 
 from kwamz_ml.item2vec.coverage import DEFAULT_BATCH, DEFAULT_TOP
+from kwamz_ml.item2vec.index import DEFAULT_INDEX_DIR, DEFAULT_WORKERS
 from kwamz_ml.item2vec.train import TrainParams
 
 if TYPE_CHECKING:
+    from kwamz_core.apple import DeveloperTokenProvider
     from kwamz_core.resolver import SongResolver
 
 DEFAULT_MODELS_DIR = Path("data/models/item2vec")
@@ -84,10 +86,9 @@ def _counts(args: argparse.Namespace) -> tuple[Iterator[tuple[str, int]], str]:
     return counts_from_parquet(args.counts), f"{args.counts.name}"
 
 
-def make_resolver(conn: psycopg.Connection) -> "SongResolver":
-    """C1's resolver with Apple Music from the environment (as the API reads it)."""
-    from kwamz_core.apple import AppleMusicClient, DeveloperTokenProvider
-    from kwamz_core.resolver import SongResolver
+def _apple_tokens() -> tuple["DeveloperTokenProvider", str]:
+    """Apple Music credentials and storefront from the environment (as the API reads them)."""
+    from kwamz_core.apple import DeveloperTokenProvider
 
     team, key_id = os.environ.get("APPLE_TEAM_ID", ""), os.environ.get("APPLE_MUSICKIT_KEY_ID", "")
     key_path = os.environ.get("APPLE_MUSICKIT_PRIVATE_KEY_PATH", "")
@@ -96,7 +97,15 @@ def make_resolver(conn: psycopg.Connection) -> "SongResolver":
             "APPLE_TEAM_ID, APPLE_MUSICKIT_KEY_ID and APPLE_MUSICKIT_PRIVATE_KEY_PATH are needed"
         )
     tokens = DeveloperTokenProvider(team, key_id, Path(key_path).read_text())
-    storefront = os.environ.get("APPLE_MUSIC_STOREFRONT", "ca")
+    return tokens, os.environ.get("APPLE_MUSIC_STOREFRONT", "ca")
+
+
+def make_resolver(conn: psycopg.Connection) -> "SongResolver":
+    """C1's resolver with Apple Music from the environment (as the API reads it)."""
+    from kwamz_core.apple import AppleMusicClient
+    from kwamz_core.resolver import SongResolver
+
+    tokens, storefront = _apple_tokens()
     return SongResolver(conn, AppleMusicClient(tokens, storefront))
 
 
@@ -125,6 +134,28 @@ def cmd_coverage(args: argparse.Namespace) -> None:
     counts, label = _counts(args)
     with psycopg.connect(_database_url()) as conn:
         print(coverage(conn, counts, label).summary())
+
+
+def cmd_index(args: argparse.Namespace) -> None:
+    from kwamz_core.apple import AppleMusicClient
+    from kwamz_ml.item2vec.index import IsrcCache, build_index
+    from kwamz_ml.item2vec.train import load
+
+    def progress(line: str) -> None:
+        print(line, file=sys.stderr, flush=True)
+
+    model = load(args.model)
+    tokens, storefront = _apple_tokens()
+    apple = AppleMusicClient(tokens, storefront)
+    cache = IsrcCache(args.out / f"apple-isrc-{storefront}.sqlite")
+    try:
+        report = build_index(
+            model, args.musicbrainz, args.out, cache, apple.songs_by_isrc,
+            storefront=storefront, workers=args.workers, progress=progress,
+        )  # fmt: skip
+    finally:
+        cache.close()
+    print(report.summary())
 
 
 def _source(parser: argparse.ArgumentParser) -> None:
@@ -177,6 +208,18 @@ def main(argv: list[str] | None = None) -> None:
     c = sub.add_parser("coverage", help="share of recordings / listens with a playable song row")
     _source(c)
     c.set_defaults(func=cmd_coverage)
+
+    i = sub.add_parser(
+        "index", help="build the local song index the API searches (Apple by ISRC; resumable)"
+    )
+    i.add_argument("model", type=Path, help="model folder, e.g. data/models/item2vec/<version>")
+    i.add_argument(
+        "--musicbrainz", type=Path, required=True,
+        help="folder with recordings/isrcs/redirects.parquet (kwamz_pipeline.musicbrainz)",
+    )  # fmt: skip
+    i.add_argument("--out", type=Path, default=DEFAULT_INDEX_DIR)
+    i.add_argument("--workers", type=int, default=DEFAULT_WORKERS, help="parallel Apple requests")
+    i.set_defaults(func=cmd_index)
 
     args = parser.parse_args(argv)
     args.func(args)

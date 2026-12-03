@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ActivityIndicator, FlatList, StyleSheet, Text, TextInput } from "react-native";
+import { ActivityIndicator, FlatList, Pressable, StyleSheet, Text, TextInput } from "react-native";
 
 import type { Song } from "../api/client";
 import { describeError, useApi } from "../api/context";
@@ -10,9 +10,11 @@ type Props = {
   onOpenRadio: (radioId: string) => void;
   onMyRadios?: () => void;
   onSignOut?: () => void;
+  /** Dev builds: open the radio check. */
+  onRadioCheck?: () => void;
 };
 
-export function SearchScreen({ onOpenRadio, onMyRadios, onSignOut }: Props) {
+export function SearchScreen({ onOpenRadio, onMyRadios, onSignOut, onRadioCheck }: Props) {
   const api = useApi();
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<Song[] | null>(null);
@@ -67,6 +69,11 @@ export function SearchScreen({ onOpenRadio, onMyRadios, onSignOut }: Props) {
         autoCorrect={false}
         autoFocus
       />
+      {onRadioCheck && (
+        <Pressable testID="radio-check" accessibilityRole="button" onPress={onRadioCheck}>
+          <Text style={styles.devLink}>Radio check (dev)</Text>
+        </Pressable>
+      )}
       {(searching || startingFrom) && <ActivityIndicator testID="loading" style={styles.spinner} />}
       {error && (
         <Text style={styles.error} accessibilityRole="alert">
@@ -103,4 +110,5 @@ const styles = StyleSheet.create({
   spinner: { marginVertical: 8 },
   error: { color: "#c0392b", marginHorizontal: 16, marginBottom: 8 },
   empty: { color: "#666", marginHorizontal: 16 },
+  devLink: { color: "#5b2bd6", marginHorizontal: 16, marginBottom: 8 },
 });
