@@ -22,6 +22,34 @@
         "title": "Body_create_import",
         "type": "object"
       },
+      "CheckRadio": {
+        "properties": {
+          "label": {
+            "description": "\"Radio 1\", \"Radio 2\", ...: which method made it is hidden.",
+            "title": "Label",
+            "type": "string"
+          },
+          "short_by": {
+            "description": "How many songs this radio couldn't find.",
+            "title": "Short By",
+            "type": "integer"
+          },
+          "tracks": {
+            "items": {
+              "$ref": "#/components/schemas/Song"
+            },
+            "title": "Tracks",
+            "type": "array"
+          }
+        },
+        "required": [
+          "label",
+          "tracks",
+          "short_by"
+        ],
+        "title": "CheckRadio",
+        "type": "object"
+      },
       "CreateRadio": {
         "properties": {
           "parent_radio_id": {
@@ -45,6 +73,25 @@
           "seed_song_id"
         ],
         "title": "CreateRadio",
+        "type": "object"
+      },
+      "CreateRadioCheck": {
+        "properties": {
+          "seed_song_id": {
+            "$ref": "#/components/schemas/SongId"
+          },
+          "songs_per_radio": {
+            "default": 19,
+            "maximum": 19.0,
+            "minimum": 1.0,
+            "title": "Songs Per Radio",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "seed_song_id"
+        ],
+        "title": "CreateRadioCheck",
         "type": "object"
       },
       "EventBatchResult": {
@@ -452,6 +499,50 @@
         "title": "Radio",
         "type": "object"
       },
+      "RadioCheck": {
+        "description": "A blind comparison of radio methods from one seed (dev tools only).",
+        "properties": {
+          "id": {
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "radios": {
+            "items": {
+              "$ref": "#/components/schemas/CheckRadio"
+            },
+            "title": "Radios",
+            "type": "array"
+          },
+          "seed_song": {
+            "$ref": "#/components/schemas/Song"
+          },
+          "songs_per_radio": {
+            "title": "Songs Per Radio",
+            "type": "integer"
+          },
+          "votes": {
+            "additionalProperties": {
+              "type": "boolean"
+            },
+            "description": "Similar to the seed, per song; one vote counts in every radio with it.",
+            "propertyNames": {
+              "$ref": "#/components/schemas/SongId"
+            },
+            "title": "Votes",
+            "type": "object"
+          }
+        },
+        "required": [
+          "id",
+          "seed_song",
+          "songs_per_radio",
+          "radios",
+          "votes"
+        ],
+        "title": "RadioCheck",
+        "type": "object"
+      },
       "RadioPosition": {
         "maximum": 19.0,
         "minimum": 0.0,
@@ -640,6 +731,19 @@
         ],
         "title": "ValidationError",
         "type": "object"
+      },
+      "Vote": {
+        "properties": {
+          "similar": {
+            "title": "Similar",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "similar"
+        ],
+        "title": "Vote",
+        "type": "object"
       }
     },
     "securitySchemes": {
@@ -732,6 +836,170 @@
         "summary": "Ban",
         "tags": [
           "feedback"
+        ]
+      }
+    },
+    "/dev/radio-checks": {
+      "post": {
+        "description": "One blind radio per method from this seed. Radios that can't find enough songs\ncome back short (`short_by`), never topped up.",
+        "operationId": "create_radio_check",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateRadioCheck"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RadioCheck"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Create Radio Check",
+        "tags": [
+          "dev"
+        ]
+      }
+    },
+    "/dev/radio-checks/{check_id}": {
+      "get": {
+        "operationId": "get_radio_check",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "check_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Check Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RadioCheck"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Get Radio Check",
+        "tags": [
+          "dev"
+        ]
+      }
+    },
+    "/dev/radio-checks/{check_id}/votes/{song_id}": {
+      "put": {
+        "description": "Similar to the seed, yes or no. Counts for every radio the song is in.",
+        "operationId": "vote_radio_check",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "check_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Check Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "song_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Song Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/Vote"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/RadioCheck"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Vote Radio Check",
+        "tags": [
+          "dev"
         ]
       }
     },
@@ -1154,7 +1422,7 @@
         ]
       },
       "post": {
-        "description": "Generate a frozen radio of exactly 20 tracks from one seed song.",
+        "description": "Generate a frozen radio of exactly 20 tracks from one seed song. A new radio starts\nwith the seed itself, then 19 new songs; a continuation is 20 new songs.",
         "operationId": "create_radio",
         "requestBody": {
           "content": {

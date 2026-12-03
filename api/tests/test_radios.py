@@ -30,8 +30,10 @@ def test_create_radio_with_generator(client: TestClient, user: User, catalog: li
     assert radio["seed_strategy"] == "direct"
     assert radio["parent_radio_id"] is None
     assert [t["position"] for t in radio["tracks"]] == list(range(20))
-    assert str(catalog[0]) not in track_ids(radio)  # seed excluded
-    assert len(set(track_ids(radio))) == 20
+    seed, *new = track_ids(radio)
+    assert seed == str(catalog[0])  # the seed plays first...
+    assert str(catalog[0]) not in new  # ...and only once
+    assert len(set(new)) == 19
 
 
 def test_radio_is_saved_and_replayable(
@@ -99,7 +101,7 @@ def test_no_generator_configured_is_503(
 def test_short_radio_is_503_and_not_saved(
     client: TestClient, user: User, catalog: list[SongId], generator: FakeGenerator
 ) -> None:
-    for output in ([], list(catalog[1:20])):  # nothing; 19 songs
+    for output in ([], list(catalog[1:19])):  # nothing; 18 new songs
         generator.override = lambda _exclude, out=output: out
         response = client.post(
             "/radios", headers=user.headers, json={"seed_song_id": str(catalog[0])}
@@ -132,7 +134,7 @@ def test_invalid_generator_output_is_rejected(
     client = make_client(raise_server_exceptions=False)
     bad_outputs = [
         lambda _e: [catalog[1], catalog[1]],  # duplicate
-        lambda _e: list(catalog[1:22]),  # 21 tracks
+        lambda _e: list(catalog[1:21]),  # 20 new songs plus the seed is 21 tracks
         lambda _e: [catalog[0]],  # the seed itself
     ]
     for output in bad_outputs:
@@ -154,7 +156,8 @@ def test_dummy_generator_is_the_default(
     assert radio["model_version"] == "dummy-v1"
     assert len(radio["tracks"]) == 20
     # The stubbed catalog has one other M83 song; the rest is filled from known songs.
-    assert radio["tracks"][0]["song"]["title"] == "Wait"
+    assert radio["tracks"][0]["song"]["id"] == seed["id"]
+    assert radio["tracks"][1]["song"]["title"] == "Wait"
 
 
 def test_tracks_show_the_users_own_likes_and_bans(

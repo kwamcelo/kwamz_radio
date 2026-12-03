@@ -39,6 +39,11 @@ class Settings(BaseSettings):
     listenbrainz_user_hash_key: str = ""
     max_upload_mb: int = 1024
 
+    # Dev tools: radio checks (/dev/radio-checks), results saved in `radio_checks_dir`.
+    # Off unless DEV_TOOLS=1: the routes answer 404.
+    dev_tools: bool = False
+    radio_checks_dir: Path = Path("data/radio-checks")
+
     @field_validator("imports_store_dir", mode="before")
     @classmethod
     def _empty_is_unset(cls, value: object) -> object:

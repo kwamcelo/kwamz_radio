@@ -8,8 +8,19 @@ from kwamz_api.apple import AppleMusicClient, DeveloperTokenProvider
 from kwamz_api.auth import TokenVerifier
 from kwamz_api.db import create_pool
 from kwamz_api.generators import load_generator
+from kwamz_api.generators.methods import METHODS
 from kwamz_api.imports import ImportJobs, ThreadImportJobs, store_from_settings
-from kwamz_api.routes import events, feedback, imports, me, operation_id, radios, search
+from kwamz_api.radio_checks import RadioChecks
+from kwamz_api.routes import (
+    events,
+    feedback,
+    imports,
+    me,
+    operation_id,
+    radio_checks,
+    radios,
+    search,
+)
 from kwamz_api.routes.upload_page import render_upload_page
 from kwamz_api.routes.upload_page import router as upload_page_router
 from kwamz_api.settings import Settings, get_settings
@@ -24,6 +35,7 @@ def create_app(
     token_verifier: TokenVerifier | None = None,
     apple: AppleMusicClient | None = None,
     generator: RadioGenerator | None = None,
+    radio_checks_service: RadioChecks | None = None,
     import_store: ObjectStore | None = None,
     import_jobs: ImportJobs | None = None,
 ) -> FastAPI:
@@ -56,8 +68,10 @@ def create_app(
         else TokenVerifier.unconfigured()
     )
     app.state.apple = apple or _apple_from_settings(settings)
-    app.state.generator = generator or load_generator(
-        settings.radio_generator, GeneratorDeps(pool=app.state.pool, catalog=app.state.apple)
+    deps = GeneratorDeps(pool=app.state.pool, catalog=app.state.apple)
+    app.state.generator = generator or load_generator(settings.radio_generator, deps)
+    app.state.radio_checks = radio_checks_service or (
+        RadioChecks(settings.radio_checks_dir, deps, METHODS) if settings.dev_tools else None
     )
 
     app.state.import_store = import_store or store_from_settings(settings)
@@ -71,7 +85,7 @@ def create_app(
     def health() -> dict[str, str]:
         return {"status": "ok"}
 
-    for module in (search, radios, events, feedback, me, imports):
+    for module in (search, radios, events, feedback, me, imports, radio_checks):
         app.include_router(module.router)
     app.include_router(upload_page_router)
     return app

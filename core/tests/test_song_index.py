@@ -1,0 +1,89 @@
+from pathlib import Path
+
+import numpy as np
+import pytest
+
+from kwamz_core.song_index import SongIndex
+from kwamz_core.testing.song_index import write_index
+
+
+@pytest.fixture
+def index(tmp_path: Path) -> SongIndex:
+    #  row  key   playable  vector
+    #  0    k0    yes       (1, 0)       seed-ish
+    #  1    k1    yes       (0.9, 0.1)   closest to row 0
+    #  2    k2    no        (1, 0.01)    closer still, but not on Apple
+    #  3    k3    yes       (0, 1)       far
+    #  4    k4    yes       (-1, 0)      opposite
+    items = [
+        {"key": "k0", "mbid": "m0", "apple_id": "a0", "artist": "Odeal", "artist_mbid": "art1",
+         "genres": ["Afrobeats", "African"], "isrc": "QZHN51943257"},
+        {"key": "k1", "mbid": "m1", "apple_id": "a1", "artist": "WSTRN", "artist_mbid": "art2",
+         "genres": ["Afrobeats"]},
+        {"key": "k2", "mbid": "m2", "artist": "Odeal", "artist_mbid": "art1"},
+        {"key": "old3", "mbid": "m3", "apple_id": "a3", "artist": "odeal",
+         "genres": ["Afrobeats", "African"]},
+        {"key": "k4", "mbid": "m4", "apple_id": "a4", "artist": "Kranium", "genres": ["Reggae"]},
+    ]  # fmt: skip
+    vectors = [[1, 0], [0.9, 0.1], [1, 0.01], [0, 1], [-1, 0]]
+    folder = write_index(tmp_path / "index", items, vectors, isrcs=[("GBAAA2000002", 1)])
+    return SongIndex.load(folder)
+
+
+def test_neighbours_come_only_from_playable_songs_best_first(index: SongIndex) -> None:
+    assert index.playable == 4
+    found = index.nearest(index.vector(0), k=3)
+    assert [row for row, _ in found] == [0, 1, 3]
+    assert found[0][1] == pytest.approx(1.0)
+    assert found[1][1] > found[2][1]
+
+
+def test_excluded_rows_are_never_neighbours(index: SongIndex) -> None:
+    found = index.nearest(index.vector(0), k=10, exclude=np.array([0, 2, 4]))
+    assert [row for row, _ in found] == [1, 3]
+
+
+def test_a_songs_row_is_found_by_mbid_merged_key_apple_id_or_isrc(index: SongIndex) -> None:
+    assert index.row_for(mbid="m1") == 1
+    assert index.row_for(mbid="old3") == 3  # the model's key, a merged MBID
+    assert index.row_for(apple_id="a4") == 4
+    assert index.row_for(isrc="qzhn51943257") == 0
+    assert index.row_for(isrc="GBAAA2000002") == 1  # another ISRC of the recording
+    assert index.row_for(mbid="nope", apple_id="nope", isrc="nope") is None
+
+
+def test_rows_matching_apple_ids_and_mbids(index: SongIndex) -> None:
+    assert index.rows_matching(apple_ids=["a1"], mbids=["m4", "old3"]).tolist() == [1, 3, 4]
+    assert index.rows_matching().tolist() == []
+
+
+def test_artist_rows_by_mbid_or_by_name(index: SongIndex) -> None:
+    assert index.artist_rows(artist_mbid="art1").tolist() == [0, 2]
+    assert index.artist_rows(artist="ODEAL").tolist() == [0, 2, 3]
+    assert index.artist_rows().tolist() == []
+
+
+def test_genre_rows_share_the_most_genres(index: SongIndex) -> None:
+    assert index.genre_rows(["Afrobeats", "African"]).tolist() == [0, 3]
+    assert index.genre_rows(["Reggae", "Jazz"]).tolist() == [4]
+    assert index.genre_rows(["Jazz"]).tolist() == []
+
+
+def test_mean_vector_averages_unit_vectors_playable_or_not(index: SongIndex) -> None:
+    mean = index.mean_vector(np.array([2, 3]))  # row 2 isn't playable: read from disk
+    assert mean is not None
+    expected = (np.array([1, 0.01]) / np.linalg.norm([1, 0.01]) + np.array([0, 1])) / 2
+    assert mean == pytest.approx(expected, rel=1e-5)
+    assert index.mean_vector(np.array([], dtype=np.int64)) is None
+
+
+def test_items_carry_what_a_songs_row_needs(index: SongIndex) -> None:
+    [item] = index.items([3])
+    assert (item.row, item.key, item.mbid, item.apple_id) == (3, "old3", "m3", "a3")
+    assert item.genres == ["Afrobeats", "African"]
+
+
+def test_vectors_and_items_must_line_up(tmp_path: Path) -> None:
+    folder = write_index(tmp_path / "bad", [{"key": "k0"}], [[1, 0], [0, 1]])
+    with pytest.raises(ValueError, match="2 vectors for 1 items"):
+        SongIndex.load(folder)

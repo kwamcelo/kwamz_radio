@@ -1,0 +1,50 @@
+"""Write a small local song index (`kwamz_core.song_index`) for tests."""
+
+import json
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import numpy.typing as npt
+import pyarrow as pa
+import pyarrow.parquet as pq
+
+from kwamz_core.song_index import (
+    ISRCS_FILE,
+    ISRCS_SCHEMA,
+    ITEMS_FILE,
+    ITEMS_SCHEMA,
+    META_FILE,
+    VECTORS_FILE,
+)
+
+ITEM_DEFAULTS: dict[str, Any] = {
+    "mbid": None, "listens": 10, "title": None, "artist": None, "artist_mbid": None,
+    "isrc": None, "apple_id": None, "duration_ms": None, "genres": [],
+}  # fmt: skip
+
+
+def write_index(
+    folder: Path,
+    items: Sequence[dict[str, Any]],
+    vectors: npt.ArrayLike,
+    *,
+    isrcs: Sequence[tuple[str, int]] = (),
+    version: str = "item2vec-test",
+) -> Path:
+    """`items` need a "key"; other columns default (ITEM_DEFAULTS). Each item's own
+    "isrc" is listed in isrcs.parquet too, plus any extra (isrc, row) pairs."""
+    folder.mkdir(parents=True, exist_ok=True)
+    rows = [ITEM_DEFAULTS | item for item in items]
+    pq.write_table(pa.Table.from_pylist(rows, schema=ITEMS_SCHEMA), folder / ITEMS_FILE)
+    pairs = [(r["isrc"], i) for i, r in enumerate(rows) if r["isrc"]] + list(isrcs)
+    pq.write_table(
+        pa.table(
+            {"isrc": [p[0] for p in pairs], "row": [p[1] for p in pairs]}, schema=ISRCS_SCHEMA
+        ),
+        folder / ISRCS_FILE,
+    )
+    np.save(folder / VECTORS_FILE, np.asarray(vectors, dtype=np.float32))
+    (folder / META_FILE).write_text(json.dumps({"version": version, "storefront": "ca"}))
+    return folder

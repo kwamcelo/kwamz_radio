@@ -1,0 +1,221 @@
+"""The local song index: every item2vec song's vector plus what's needed to play it.
+
+Supabase's free tier can't hold millions of embeddings or song rows, so the API searches
+a folder on disk instead (written by `python -m kwamz_ml.item2vec index`):
+
+    index.json       version (the model's), storefront, counts
+    vectors.npy      float32 [songs x 64], row i = item i (the model's vocabulary order)
+    items.parquet    one row per model song: its vocabulary key, MusicBrainz data and,
+                     when matched by ISRC, the Apple Music song (ITEMS_SCHEMA)
+    isrcs.parquet    isrc -> row, every ISRC MusicBrainz lists for a model song
+
+Only songs with an Apple ID are ever returned as neighbours. Nothing here touches the
+database: a song gets a `songs` row only when a radio picks it (see the generator).
+"""
+
+import json
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import numpy.typing as npt
+import pyarrow as pa
+import pyarrow.compute as _pc
+import pyarrow.parquet as pq
+
+# pyarrow.compute's functions are generated at import time: pyright can't see them.
+pc: Any = _pc
+
+META_FILE = "index.json"
+VECTORS_FILE = "vectors.npy"
+ITEMS_FILE = "items.parquet"
+ISRCS_FILE = "isrcs.parquet"
+
+ITEMS_SCHEMA = pa.schema(
+    [
+        pa.field("key", pa.string(), nullable=False),  # the model's vocabulary key
+        pa.field("mbid", pa.string()),  # current MusicBrainz MBID (after merges)
+        pa.field("listens", pa.int64(), nullable=False),  # training count
+        pa.field("title", pa.string()),  # Apple's spelling when matched, else MusicBrainz's
+        pa.field("artist", pa.string()),
+        pa.field("artist_mbid", pa.string()),
+        pa.field("isrc", pa.string()),  # the ISRC the Apple song was found by
+        pa.field("apple_id", pa.string()),
+        pa.field("duration_ms", pa.int32()),
+        pa.field("genres", pa.list_(pa.string())),
+    ]
+)
+ISRCS_SCHEMA = pa.schema(
+    [pa.field("isrc", pa.string(), nullable=False), pa.field("row", pa.int32(), nullable=False)]
+)
+
+type Vector = npt.NDArray[np.float32]
+type Rows = npt.NDArray[np.int64]
+
+
+@dataclass(frozen=True)
+class IndexItem:
+    row: int
+    key: str
+    mbid: str | None
+    listens: int
+    title: str | None
+    artist: str | None
+    artist_mbid: str | None
+    isrc: str | None
+    apple_id: str | None
+    duration_ms: int | None
+    genres: list[str]
+
+
+def _unit_rows(matrix: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
+    norms = np.linalg.norm(matrix, axis=1, keepdims=True)
+    norms[norms == 0] = 1.0
+    return (matrix / norms).astype(np.float32, copy=False)
+
+
+class SongIndex:
+    """Loaded once per process. Lookups scan Arrow columns (tens of milliseconds over
+    millions of rows), which is fine at a few per radio and needs no extra memory."""
+
+    def __init__(self, meta: dict[str, Any], vectors: npt.NDArray[np.float32], items: pa.Table,
+                 isrcs: pa.Table) -> None:  # fmt: skip
+        if len(vectors) != items.num_rows:
+            raise ValueError(f"{len(vectors)} vectors for {items.num_rows} items")
+        self.meta = meta
+        self.version: str = meta["version"]
+        self._vectors = vectors
+        self._items = items
+        self._isrcs = isrcs
+        # Neighbours come only from playable songs: their unit vectors, kept in memory.
+        self._playable: Rows = np.flatnonzero(
+            pc.is_valid(items["apple_id"]).to_numpy(zero_copy_only=False)
+        )
+        self._unit = _unit_rows(np.asarray(vectors[self._playable], dtype=np.float32))
+        self._artist_lower: pa.ChunkedArray | None = None
+
+    @classmethod
+    def load(cls, folder: Path) -> "SongIndex":
+        meta = json.loads((folder / META_FILE).read_text())
+        vectors = np.load(folder / VECTORS_FILE, mmap_mode="r")
+        items = pq.read_table(folder / ITEMS_FILE, schema=ITEMS_SCHEMA)
+        isrcs = pq.read_table(folder / ISRCS_FILE, schema=ISRCS_SCHEMA)
+        return cls(meta, vectors, items, isrcs)
+
+    def __len__(self) -> int:
+        return self._items.num_rows
+
+    @property
+    def playable(self) -> int:
+        return len(self._playable)
+
+    # --- finding songs ---------------------------------------------------------------
+
+    def _first(self, column: pa.ChunkedArray, value: str) -> int | None:
+        at = pc.index(column, value).as_py()
+        return None if at is None or at < 0 else int(at)
+
+    def row_for(
+        self, *, mbid: str | None = None, apple_id: str | None = None, isrc: str | None = None
+    ) -> int | None:
+        """The model song behind a `songs` row: by MBID (also a merged one), else the
+        same Apple song, else any recording carrying its ISRC."""
+        if mbid:
+            for column in ("key", "mbid"):
+                if (row := self._first(self._items[column], mbid)) is not None:
+                    return row
+        if apple_id and (row := self._first(self._items["apple_id"], apple_id)) is not None:
+            return row
+        if isrc:
+            at = self._first(self._isrcs["isrc"], isrc.upper())
+            if at is not None:
+                return int(self._isrcs["row"][at].as_py())
+        return None
+
+    def rows_matching(self, *, apple_ids: Iterable[str] = (), mbids: Iterable[str] = ()) -> Rows:
+        """Rows whose Apple ID or MBID is among these (e.g. a user's banned songs)."""
+        mask = np.zeros(len(self), dtype=bool)
+        if apple_ids := list(apple_ids):
+            hit = pc.is_in(self._items["apple_id"], value_set=pa.array(apple_ids, pa.string()))
+            mask |= pc.fill_null(hit, False).to_numpy(zero_copy_only=False)
+        if mbids := list(mbids):
+            values = pa.array(mbids, pa.string())
+            for column in ("key", "mbid"):
+                hit = pc.is_in(self._items[column], value_set=values)
+                mask |= pc.fill_null(hit, False).to_numpy(zero_copy_only=False)
+        return np.flatnonzero(mask)
+
+    def artist_rows(self, *, artist_mbid: str | None = None, artist: str | None = None) -> Rows:
+        """Every model song by this artist: by MBID when known, else by credited name."""
+        if artist_mbid:
+            hit = pc.equal(self._items["artist_mbid"], artist_mbid)
+        elif artist:
+            if self._artist_lower is None:
+                self._artist_lower = pc.utf8_lower(self._items["artist"])
+            hit = pc.equal(self._artist_lower, artist.lower())
+        else:
+            return np.empty(0, dtype=np.int64)
+        return np.flatnonzero(pc.fill_null(hit, False).to_numpy(zero_copy_only=False))
+
+    def genre_rows(self, genres: Sequence[str]) -> Rows:
+        """Playable songs sharing the most of these Apple genres with the seed (all of
+        them equally: never ranked by popularity)."""
+        if not genres:
+            return np.empty(0, dtype=np.int64)
+        column = self._items["genres"].combine_chunks()
+        flat = pc.list_flatten(column)
+        owner = pc.list_parent_indices(column).to_numpy()
+        hit = pc.is_in(flat, value_set=pa.array(list(genres), pa.string()))
+        shared = np.bincount(
+            owner[pc.fill_null(hit, False).to_numpy(zero_copy_only=False)], minlength=len(self)
+        )
+        best = shared.max(initial=0)
+        return np.flatnonzero(shared == best) if best > 0 else np.empty(0, dtype=np.int64)
+
+    def items(self, rows: Sequence[int] | Rows) -> list[IndexItem]:
+        taken = self._items.take(pa.array(np.asarray(rows, dtype=np.int64)))
+        return [IndexItem(row=int(r), **d) for r, d in zip(rows, taken.to_pylist(), strict=True)]
+
+    # --- vectors ---------------------------------------------------------------------
+
+    def vector(self, row: int) -> Vector:
+        return np.asarray(self._vectors[row], dtype=np.float32)
+
+    def _positions(self, rows: Rows) -> tuple[Rows, npt.NDArray[np.bool_]]:
+        """Where each row sits among the playable rows, and whether it is one."""
+        if len(self._playable) == 0:
+            return np.zeros(len(rows), dtype=np.int64), np.zeros(len(rows), dtype=bool)
+        at = np.clip(np.searchsorted(self._playable, rows), 0, len(self._playable) - 1)
+        return at, self._playable[at] == rows
+
+    def mean_vector(self, rows: Rows) -> Vector | None:
+        """The mean of these songs' unit vectors (playable ones from memory, others read
+        from disk), or None for no rows."""
+        if len(rows) == 0:
+            return None
+        rows = np.unique(rows)
+        at, inside = self._positions(rows)
+        parts = [self._unit[at[inside]]]
+        if (~inside).any():
+            parts.append(_unit_rows(np.asarray(self._vectors[rows[~inside]], dtype=np.float32)))
+        stacked = np.concatenate(parts)
+        return stacked.mean(axis=0).astype(np.float32)
+
+    def nearest(
+        self, vector: Vector, k: int, exclude: Rows | None = None
+    ) -> list[tuple[int, float]]:
+        """The k playable songs closest to `vector` (cosine), best first, as (row,
+        similarity), never a row in `exclude`."""
+        norm = float(np.linalg.norm(vector))
+        if norm == 0 or k <= 0 or len(self._playable) == 0:
+            return []
+        sims = self._unit @ (np.asarray(vector, dtype=np.float32) / norm)
+        if exclude is not None and len(exclude):
+            at, inside = self._positions(np.asarray(exclude))
+            sims[at[inside]] = -np.inf
+        k = min(k, len(sims))
+        top = np.argpartition(-sims, k - 1)[:k]
+        top = top[np.argsort(-sims[top], kind="stable")]
+        return [(int(self._playable[i]), float(sims[i])) for i in top if np.isfinite(sims[i])]

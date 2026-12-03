@@ -179,9 +179,9 @@ class TestItem2VecContract(GeneratorContract):
 def test_version_names_the_active_model(
     data: Data, model: str, generator: Item2VecGenerator
 ) -> None:
-    assert generator.version == "item2vec-none+hw1"  # until the first radio
+    assert generator.version == "item2vec-none+hw2"  # until the first radio
     generator.generate(uuid.uuid4(), data.song("Seed", "Seed Artist"))
-    assert generator.version == f"{model}+hw1"
+    assert generator.version == f"{model}+hw2"
 
 
 # --- direct: nearest neighbours --------------------------------------------------------
@@ -198,7 +198,7 @@ def test_neighbours_of_the_seed_come_from_its_cluster(
     result = generator.generate(uuid.uuid4(), seed)
 
     assert result.seed_strategy == "direct"
-    assert result.model_version == f"{model}+hw1"
+    assert result.model_version == f"{model}+hw2"
     assert len(result.tracks) == 20
     assert all(t.startswith("A ") for t in titles(pool, result.tracks))
 
@@ -333,7 +333,7 @@ def test_no_vector_at_all_fills_from_the_dummy_spaced_out(
     result = generator.generate(uuid.uuid4(), seed)
 
     assert result.seed_strategy == "fallback_artist"
-    assert result.model_version == f"{model}+hw1"
+    assert result.model_version == f"{model}+hw2"
     assert len(result.tracks) == len(set(result.tracks)) == 20
     artists = artists_of(pool, result.tracks)
     # The dummy returns the seed artist's 10 songs first; spaced out, they are mixed in

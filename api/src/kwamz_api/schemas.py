@@ -113,3 +113,30 @@ class Import(BaseModel):
     error: str | None = Field(description="Why it failed, for the uploader.")
     created_at: datetime
     finished_at: datetime | None
+
+
+class CreateRadioCheck(BaseModel):
+    seed_song_id: SongId
+    songs_per_radio: Annotated[int, Field(ge=1, le=19)] = 19
+
+
+class CheckRadio(BaseModel):
+    label: str = Field(description='"Radio 1", "Radio 2", ...: which method made it is hidden.')
+    tracks: list[Song]
+    short_by: int = Field(description="How many songs this radio couldn't find.")
+
+
+class RadioCheck(BaseModel):
+    """A blind comparison of radio methods from one seed (dev tools only)."""
+
+    id: UUID
+    seed_song: Song
+    songs_per_radio: int
+    radios: list[CheckRadio]
+    votes: dict[SongId, bool] = Field(
+        description="Similar to the seed, per song; one vote counts in every radio with it."
+    )
+
+
+class Vote(BaseModel):
+    similar: bool
