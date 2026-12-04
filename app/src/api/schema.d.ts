@@ -307,7 +307,7 @@ export interface components {
             seed_song_id: components["schemas"]["SongId"];
             /**
              * Songs Per Radio
-             * @default 19
+             * @default 20
              */
             songs_per_radio: number;
         };
@@ -506,7 +506,7 @@ export interface components {
             songs: components["schemas"]["Song"][];
         };
         /** @enum {string} */
-        SeedStrategy: "direct" | "fallback_artist" | "fallback_similar_artist" | "fallback_genre";
+        SeedStrategy: "direct" | "fallback_artist" | "fallback_similar_artist" | "fallback_genre" | "fallback_personal";
         /** Song */
         Song: {
             /** Apple Id */

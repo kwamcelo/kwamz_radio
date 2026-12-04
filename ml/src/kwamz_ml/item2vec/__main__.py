@@ -1,4 +1,4 @@
-"""CLI: `uv run python -m kwamz_ml.item2vec {train,publish,resolve,coverage,index} ...`.
+"""CLI: `uv run python -m kwamz_ml.item2vec {train,publish,resolve,coverage,index,names} ...`.
 
 See README.md ("item2vec").
 """
@@ -158,6 +158,12 @@ def cmd_index(args: argparse.Namespace) -> None:
     print(report.summary())
 
 
+def cmd_names(args: argparse.Namespace) -> None:
+    from kwamz_ml.item2vec.index import write_names
+
+    print(f"names.parquet written for {write_names(args.index):,} songs in {args.index}")
+
+
 def _source(parser: argparse.ArgumentParser) -> None:
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--model", type=Path, help="model folder: rank by its vocabulary counts")
@@ -220,6 +226,12 @@ def main(argv: list[str] | None = None) -> None:
     i.add_argument("--out", type=Path, default=DEFAULT_INDEX_DIR)
     i.add_argument("--workers", type=int, default=DEFAULT_WORKERS, help="parallel Apple requests")
     i.set_defaults(func=cmd_index)
+
+    n = sub.add_parser(
+        "names", help="add names.parquet (find seeds by title + artist) to a built index"
+    )
+    n.add_argument("index", type=Path, help="index folder, e.g. data/item2vec-index/<version>")
+    n.set_defaults(func=cmd_names)
 
     args = parser.parse_args(argv)
     args.func(args)
