@@ -8,12 +8,17 @@ a folder on disk instead (written by `python -m kwamz_ml.item2vec index`):
     items.parquet    one row per model song: its vocabulary key, MusicBrainz data and,
                      when matched by ISRC, the Apple Music song (ITEMS_SCHEMA)
     isrcs.parquet    isrc -> row, every ISRC MusicBrainz lists for a model song
+    names.parquet    title hash -> row, to find a seed by title + artist (optional:
+                     `python -m kwamz_ml.item2vec names <folder>` adds it to an index)
 
 Only songs with an Apple ID are ever returned as neighbours. Nothing here touches the
 database: a song gets a `songs` row only when a radio picks it (see the generator).
 """
 
+import hashlib
 import json
+import logging
+import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,6 +30,8 @@ import pyarrow as pa
 import pyarrow.compute as _pc
 import pyarrow.parquet as pq
 
+from kwamz_core.resolver import normalize
+
 # pyarrow.compute's functions are generated at import time: pyright can't see them.
 pc: Any = _pc
 
@@ -32,6 +39,10 @@ META_FILE = "index.json"
 VECTORS_FILE = "vectors.npy"
 ITEMS_FILE = "items.parquet"
 ISRCS_FILE = "isrcs.parquet"
+NAMES_FILE = "names.parquet"
+NAMES_ITEMS_KEY = "items"  # names.parquet metadata: the item count it was made from
+
+log = logging.getLogger(__name__)
 
 ITEMS_SCHEMA = pa.schema(
     [
@@ -49,6 +60,9 @@ ITEMS_SCHEMA = pa.schema(
 )
 ISRCS_SCHEMA = pa.schema(
     [pa.field("isrc", pa.string(), nullable=False), pa.field("row", pa.int32(), nullable=False)]
+)
+NAMES_SCHEMA = pa.schema(
+    [pa.field("title", pa.int64(), nullable=False), pa.field("row", pa.int32(), nullable=False)]
 )
 
 type Vector = npt.NDArray[np.float32]
@@ -76,12 +90,51 @@ def _unit_rows(matrix: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
     return (matrix / norms).astype(np.float32, copy=False)
 
 
+def _hash(normalised: str) -> int:
+    digest = hashlib.blake2b(normalised.encode(), digest_size=8).digest()
+    return int.from_bytes(digest, "little", signed=True)
+
+
+def name_table(titles: Iterable[str | None]) -> pa.Table:
+    """(title hash, row), sorted by hash: what names.parquet holds, plus how many items
+    it was made from (to spot a stale file). Titles that normalise to nothing ("?",
+    "!!!!!!!", "=") are left out: they can't be told apart by name."""
+    hashes: list[int] = []
+    rows: list[int] = []
+    count = 0
+    for row, title in enumerate(titles):
+        count += 1
+        if normalised := normalize(title or ""):
+            hashes.append(_hash(normalised))
+            rows.append(row)
+    keys = np.asarray(hashes, dtype=np.int64)
+    order = np.argsort(keys, kind="stable")
+    table = pa.table(
+        {"title": keys[order], "row": np.asarray(rows, dtype=np.int32)[order]},
+        schema=NAMES_SCHEMA,
+    )
+    return table.replace_schema_metadata({NAMES_ITEMS_KEY: str(count)})
+
+
+# Credit separators: "A & B", "A, B", "A; B", "A x B", "A feat. B", "A with B".
+_CREDIT_SPLIT = re.compile(r"\s*(?:[&,;]|\s[x×]\s|\b(?:feat\.?|ft\.?|featuring|with)\s)\s*", re.I)
+
+
+def credited_names(artist: str | None) -> frozenset[str]:
+    """The normalised artist names in a credit: "Odeal & WSTRN" -> {"odeal", "wstrn"}."""
+    return frozenset(n for part in _CREDIT_SPLIT.split(artist or "") if (n := normalize(part)))
+
+
+def _same_artists(a: frozenset[str], b: frozenset[str]) -> bool:
+    return bool(a) and (a <= b or b <= a)
+
+
 class SongIndex:
     """Loaded once per process. Lookups scan Arrow columns (tens of milliseconds over
     millions of rows), which is fine at a few per radio and needs no extra memory."""
 
     def __init__(self, meta: dict[str, Any], vectors: npt.NDArray[np.float32], items: pa.Table,
-                 isrcs: pa.Table) -> None:  # fmt: skip
+                 isrcs: pa.Table, names: pa.Table | None = None) -> None:  # fmt: skip
         if len(vectors) != items.num_rows:
             raise ValueError(f"{len(vectors)} vectors for {items.num_rows} items")
         self.meta = meta
@@ -95,6 +148,20 @@ class SongIndex:
         )
         self._unit = _unit_rows(np.asarray(vectors[self._playable], dtype=np.float32))
         self._artist_lower: pa.ChunkedArray | None = None
+        # Sorted title hashes and their rows (~140 MB for 11 M songs); None for an index
+        # built before names.parquet.
+        self._names: tuple[npt.NDArray[np.int64], npt.NDArray[np.int32]] | None = None
+        if names is not None:
+            made_from = (names.schema.metadata or {}).get(NAMES_ITEMS_KEY.encode())
+            if made_from is None or int(made_from) != items.num_rows:
+                log.warning(
+                    "names.parquet was made from %s items, not %s (rerun `item2vec names`):"
+                    " seeds won't be found by name",
+                    made_from.decode() if made_from else "unknown",
+                    items.num_rows,
+                )
+            else:
+                self._names = (names["title"].to_numpy(), names["row"].to_numpy())
 
     @classmethod
     def load(cls, folder: Path) -> "SongIndex":
@@ -102,7 +169,13 @@ class SongIndex:
         vectors = np.load(folder / VECTORS_FILE, mmap_mode="r")
         items = pq.read_table(folder / ITEMS_FILE, schema=ITEMS_SCHEMA)
         isrcs = pq.read_table(folder / ISRCS_FILE, schema=ISRCS_SCHEMA)
-        return cls(meta, vectors, items, isrcs)
+        names_path = folder / NAMES_FILE
+        names = None
+        if names_path.exists():  # reading with a schema drops the file's metadata: keep it
+            names = pq.read_table(names_path, schema=NAMES_SCHEMA).replace_schema_metadata(
+                pq.read_schema(names_path).metadata
+            )
+        return cls(meta, vectors, items, isrcs, names)
 
     def __len__(self) -> int:
         return self._items.num_rows
@@ -146,6 +219,35 @@ class SongIndex:
                 hit = pc.is_in(self._items[column], value_set=values)
                 mask |= pc.fill_null(hit, False).to_numpy(zero_copy_only=False)
         return np.flatnonzero(mask)
+
+    def rows_named(self, title: str, artist: str) -> Rows:
+        """Every model song with this title (normalised as the song resolver does) and an
+        artist credit naming the same artists, or all of one's among the other's ("A" and
+        "A & B", never "X" and "STS x RJD2"). Empty for a title that normalises to
+        nothing, or without names.parquet."""
+        wanted = normalize(title)
+        artists = credited_names(artist)
+        if self._names is None or not wanted or not artists:
+            return np.empty(0, dtype=np.int64)
+        hashes, rows = self._names
+        key = _hash(wanted)
+        start = np.searchsorted(hashes, key, side="left")
+        end = np.searchsorted(hashes, key, side="right")
+        candidates = rows[start:end].astype(np.int64)
+        if len(candidates) == 0:
+            return candidates
+        taken = self._items.select(["title", "artist"]).take(pa.array(candidates))
+        keep = [
+            row
+            for row, t, a in zip(
+                candidates.tolist(),
+                taken["title"].to_pylist(),
+                taken["artist"].to_pylist(),
+                strict=True,
+            )
+            if normalize(t or "") == wanted and _same_artists(credited_names(a), artists)
+        ]
+        return np.asarray(sorted(keep), dtype=np.int64)
 
     def artist_rows(self, *, artist_mbid: str | None = None, artist: str | None = None) -> Rows:
         """Every model song by this artist: by MBID when known, else by credited name."""

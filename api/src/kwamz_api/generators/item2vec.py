@@ -2,7 +2,8 @@
 
 1. Query vector. The seed's own ("direct"): from `songs.embedding`, or with the local
    index (ITEM2VEC_INDEX_DIR) the model song with the seed's MBID, Apple ID or ISRC (an
-   Apple-only seed is linked to that MBID on the way). Without one, in order:
+   Apple-only seed is linked to that MBID on the way), else the most-listened one with
+   its title and artist. Without one, in order:
    - "fallback_artist": the mean of the seed artist's songs;
    - "fallback_similar_artist": the mean over the seed artist's most similar artists
      (`similar_artists`) of each artist's mean song;

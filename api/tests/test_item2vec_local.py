@@ -173,6 +173,76 @@ def test_a_seed_is_found_by_isrc_when_its_apple_id_differs(
     assert all(s.title.startswith("Near ") for s in stored(db, result.tracks))
 
 
+def test_a_seed_missed_by_id_is_found_by_name_and_its_most_listened_copy_wins(
+    world: World, pool: ConnectionPool, db: psycopg.Connection
+) -> None:
+    a, b = direction(world.rng), direction(world.rng)
+    world.cluster("Near", a, 25)
+    world.cluster("Far", b, 25)
+    # two copies in the model (no ISRC, so not playable), the album one far more listened
+    world.item("Composure 2", "Odeal", near(b, world.rng), apple_id=None, listens=5)
+    world.item("Composure 2 (feat. X)", "Odeal", near(a, world.rng), apple_id=None, listens=90)
+    seed = world.app_song("Composure 2", "Odeal", apple_id=f"other-{world.tag}")
+
+    result = world.generator(pool).generate(uuid.uuid4(), seed)
+
+    assert result.seed_strategy == "direct"
+    assert all(s.title.startswith("Near ") for s in stored(db, result.tracks))
+    # a name match may be another recording: the seed row is not linked to it
+    assert get_songs(db, [seed.id])[seed.id].mbid is None
+
+
+def test_by_name_the_same_artists_beat_a_famous_credit_only_containing_them(
+    world: World, pool: ConnectionPool, db: psycopg.Connection
+) -> None:
+    a, b = direction(world.rng), direction(world.rng)
+    world.cluster("Near", a, 25)
+    world.cluster("Far", b, 25)
+    world.item("Stay", "Justin Bieber", near(b, world.rng), apple_id=None, listens=10_000)
+    world.item("Stay", "The Kid LAROI & Justin Bieber", near(a, world.rng), apple_id=None,
+               listens=50)  # fmt: skip
+    seed = world.app_song("Stay", "The Kid LAROI & Justin Bieber", apple_id=f"s-{world.tag}")
+
+    result = world.generator(pool).generate(uuid.uuid4(), seed)
+
+    assert result.seed_strategy == "direct"
+    assert all(s.title.startswith("Near ") for s in stored(db, result.tracks))
+
+
+def test_by_name_a_copy_of_a_far_off_length_is_dropped(
+    world: World, pool: ConnectionPool, db: psycopg.Connection
+) -> None:
+    a, b = direction(world.rng), direction(world.rng)
+    world.cluster("Near", a, 25)
+    world.cluster("Far", b, 25)
+    world.item("Composure 2", "Odeal", near(b, world.rng), apple_id=None, listens=1000,
+               duration_ms=400_000)  # an extended mix  # fmt: skip
+    world.item("Composure 2", "Odeal", near(a, world.rng), apple_id=None, listens=5,
+               duration_ms=209_000)  # fmt: skip
+    seed = world.app_song("Composure 2", "Odeal", apple_id=f"c-{world.tag}", duration_ms=200_000)
+
+    result = world.generator(pool).generate(uuid.uuid4(), seed)
+
+    assert result.seed_strategy == "direct"
+    assert all(s.title.startswith("Near ") for s in stored(db, result.tracks))
+
+
+def test_a_by_name_miss_falls_through_to_the_artist(
+    world: World, pool: ConnectionPool, db: psycopg.Connection
+) -> None:
+    a, b = direction(world.rng), direction(world.rng)
+    world.cluster("Own", a, 5, artists=1)  # "Own Artist 0 <tag>"
+    world.cluster("Near", a, 25)
+    world.cluster("Far", b, 25)
+    world.item("Composure 2", "Someone Else", near(b, world.rng), apple_id=None)
+    seed = world.app_song("Composure 2", "Own Artist 0", apple_id=f"m-{world.tag}")
+
+    result = world.generator(pool).generate(uuid.uuid4(), seed)
+
+    assert result.seed_strategy == "fallback_artist"
+    assert not any(s.title.startswith("Far ") for s in stored(db, result.tracks))
+
+
 def test_banned_and_unplayable_songs_never_come_back(
     world: World, pool: ConnectionPool, db: psycopg.Connection
 ) -> None:
