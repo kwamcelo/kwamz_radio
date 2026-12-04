@@ -153,3 +153,25 @@ def test_stale_names_are_ignored_with_a_warning(
 
     assert index.rows_named("Composure 2", "Odeal").tolist() == []
     assert "made from 2 items, not 1" in caplog.text
+
+
+def test_nearest_unmatched_finds_named_songs_without_an_apple_id(tmp_path: Path) -> None:
+    items = [
+        {"key": "k0", "apple_id": "a0", "title": "Played", "artist": "A"},
+        {"key": "k1", "title": "Close", "artist": "B"},
+        {"key": "k2", "title": "Closer", "artist": "C"},
+        {"key": "k3", "title": "Far", "artist": "D"},
+        {"key": "k4", "artist": "E"},  # no title: nothing to search for
+    ]
+    vectors = [[1, 0], [0.8, 0.2], [1, 0.05], [-1, 0], [1, 0]]
+    folder = write_index(tmp_path / "index", items, vectors)
+    query = np.array([1, 0], np.float32)
+
+    assert SongIndex.load(folder).nearest_unmatched(query, 5) == []
+    index = SongIndex.load(folder, unmatched=True)
+    found = index.nearest_unmatched(query, 2)
+    assert [row for row, _ in found] == [2, 1]
+    assert found[0][1] == pytest.approx(1 / np.linalg.norm([1, 0.05]), rel=1e-3)
+    rest = index.nearest_unmatched(query, 5, exclude=np.array([2]))
+    assert [row for row, _ in rest] == [1, 3]
+    assert [row for row, _ in index.nearest(query, 5)] == [0]

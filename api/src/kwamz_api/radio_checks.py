@@ -20,12 +20,16 @@ from uuid import UUID, uuid4
 
 import psycopg
 
+from kwamz_api.generators.apple_search import longer_wait
 from kwamz_api.generators.methods import RadioMethod
 from kwamz_core.radio import GeneratorDeps, RadioGenerator
 from kwamz_core.songs import Song, SongId, get_songs
 
 # The owner's own checks. Other testers (slice 4) get a random id each.
 OWNER = "owner"
+# Every method waits this long for Apple search (normal radios: a few seconds), so
+# answers arriving late don't favour the methods that happen to run later.
+CHECK_SEARCH_WAIT_S = 15.0
 
 
 class CheckNotFound(LookupError):
@@ -85,9 +89,10 @@ class RadioChecks:
         self._shuffle(names)
         radios: list[dict[str, Any]] = []
         for i, name in enumerate(names, start=1):
-            result = self._generator(name).generate(
-                user_id, seed, n=songs_per_radio, exclude=exclude | {seed.id}
-            )
+            with longer_wait(CHECK_SEARCH_WAIT_S):
+                result = self._generator(name).generate(
+                    user_id, seed, n=songs_per_radio, exclude=exclude | {seed.id}
+                )
             tracks = list(dict.fromkeys(t for t in result.tracks if t not in exclude))
             tracks = [t for t in tracks if t != seed.id][:songs_per_radio]
             radios.append(

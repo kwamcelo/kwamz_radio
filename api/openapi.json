@@ -81,8 +81,8 @@
             "$ref": "#/components/schemas/SongId"
           },
           "songs_per_radio": {
-            "default": 19,
-            "maximum": 19.0,
+            "default": 20,
+            "maximum": 20.0,
             "minimum": 1.0,
             "title": "Songs Per Radio",
             "type": "integer"

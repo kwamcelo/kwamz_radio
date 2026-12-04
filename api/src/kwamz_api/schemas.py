@@ -117,7 +117,7 @@ class Import(BaseModel):
 
 class CreateRadioCheck(BaseModel):
     seed_song_id: SongId
-    songs_per_radio: Annotated[int, Field(ge=1, le=19)] = 19
+    songs_per_radio: Annotated[int, Field(ge=1, le=20)] = 20
 
 
 class CheckRadio(BaseModel):
