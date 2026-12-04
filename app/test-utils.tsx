@@ -55,18 +55,30 @@ export class FakePlayer implements Player {
   private listeners = new Set<(event: PlayerEvent) => void>();
   /** Songs load() reports as unplayable. */
   unplayable = new Set<string>();
-  load = jest.fn(async (songs: Song[], _startIndex: number) =>
-    songs.filter((s) => !this.unplayable.has(s.id)),
-  );
-  append = jest.fn(async (songs: Song[]) => songs.filter((s) => !this.unplayable.has(s.id)));
+  /** What load() and append() accepted, in order. */
+  queue: Song[] = [];
+  load = jest.fn(async (songs: Song[], _startIndex: number) => {
+    this.queue = songs.filter((s) => !this.unplayable.has(s.id));
+    this.emit({ type: "queue" });
+    return this.queue;
+  });
+  append = jest.fn(async (songs: Song[]) => {
+    const added = songs.filter((s) => !this.unplayable.has(s.id));
+    this.queue = [...this.queue, ...added];
+    this.emit({ type: "queue" });
+    return added;
+  });
   play = jest.fn(async () => this.emit({ type: "status", status: "playing" }));
   pause = jest.fn(async () => this.emit({ type: "status", status: "paused" }));
-  seek = jest.fn(async (_positionMs: number) => {});
+  seek = jest.fn(async (positionMs: number) => {
+    this.position = positionMs;
+  });
   next = jest.fn(async () => {});
   addToLibrary? = jest.fn(async (_song: Song) => {});
   /** What positionMs() reports. */
   position = 0;
   positionMs = () => this.position;
+  queued = () => this.queue;
 
   subscribe(listener: (event: PlayerEvent) => void) {
     this.listeners.add(listener);

@@ -9,7 +9,7 @@ export const PROGRESS_EVERY_MS = 10_000;
 /** A position jump this much beyond the time that passed counts as a seek. */
 const SEEK_THRESHOLD_MS = 3_000;
 /** Ending this close to the song's end counts as completing it. */
-const COMPLETE_WITHIN_MS = 5_000;
+export const COMPLETE_WITHIN_MS = 5_000;
 /** The player reports "paused" for a moment while changing songs: only a pause that
  * lasts this long is logged. */
 export const PAUSE_SETTLE_MS = 1_000;
@@ -62,7 +62,7 @@ export class PlaybackTracker {
     if (!this.unsubscribe) {
       this.unsubscribe = this.player.subscribe((event) => {
         if (event.type === "status") this.onStatus(event.status);
-        else this.onTrack(event.songId);
+        else if (event.type === "track") this.onTrack(event.songId);
       });
     }
     if (!this.interval) this.interval = setInterval(() => this.tick(), TICK_MS);
@@ -129,6 +129,23 @@ export class PlaybackTracker {
   /** The next song change was asked for in the app (the Next button). */
   markSkip(): void {
     this.skipRequested = true;
+  }
+
+  /**
+   * The app is moving the current song to `positionMs` (the mini player's scrubber). Call
+   * before `player.seek`: logs the seek now and moves the tracked position, so the next
+   * tick doesn't see a jump and a song change right after uses the new position.
+   */
+  seeked(positionMs: number): void {
+    const current = this.current;
+    if (!current) return;
+    if (current.started) {
+      this.emit("seek", current.song, positionMs, {
+        from_ms: Math.round(this.player.positionMs()),
+      });
+    }
+    current.positionMs = positionMs;
+    this.lastTick = this.now();
   }
 
   /** Song id and position of what's playing now, for feedback events. */
