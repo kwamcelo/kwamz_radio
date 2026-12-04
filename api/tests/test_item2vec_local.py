@@ -19,11 +19,21 @@ from psycopg import sql
 from psycopg_pool import ConnectionPool
 
 from kwamz_api.generators.item2vec import Item2VecGenerator, Item2VecSettings, neighbours_from
-from kwamz_api.generators.methods import NoFill
+from kwamz_api.generators.methods import NoFill, baseline, has_local_index, stand_in
 from kwamz_api.generators.neighbours import LocalNeighbours, PgNeighbours
-from kwamz_api.generators.seeds import DEFAULT_FINDERS, FoundSeed, SeedContext, known
+from kwamz_api.generators.seeds import (
+    DEFAULT_FINDERS,
+    STAND_IN_FINDERS,
+    Fallbacks,
+    FoundSeed,
+    SeedContext,
+    SeedFinder,
+    StandIn,
+    known,
+    measure_stand_in,
+)
 from kwamz_core.embeddings import EMBEDDING_DIM
-from kwamz_core.radio import GeneratorDeps, RadioGenerator
+from kwamz_core.radio import GeneratorDeps, RadioGenerator, RadioResult
 from kwamz_core.song_index import SongIndex
 from kwamz_core.songs import Song, SongId, get_songs
 from kwamz_core.testing.generator_contract import GeneratorCase, GeneratorContract
@@ -292,3 +302,109 @@ def test_a_new_seed_finder_slots_in_before_the_fallbacks(
     tracks = gen.generate(uuid.uuid4(), seed).tracks
 
     assert all(s.title.startswith("Near ") for s in stored(db, tracks))
+
+
+def test_a_forced_stand_in_never_uses_the_seed_it_knows(
+    world: World, pool: ConnectionPool, db: psycopg.Connection, tmp_path: Path
+) -> None:
+    a, c = direction(world.rng), direction(world.rng)
+    own = world.cluster("Own", a, 5, artists=1)  # "Own Artist 0 <tag>"
+    world.cluster("Near", a, 25)
+    world.cluster("Odd", c, 25)
+    seed_row = world.item("Seed", "Own Artist 0", c)  # sounds unlike the artist's others
+    seed = world.app_song("Seed", "Own Artist 0", apple_id=world.items[seed_row]["apple_id"])
+    folder = write_index(tmp_path / "index", world.items, world.vectors, version="item2vec-x")
+    index = SongIndex.load(folder)
+
+    def radio(finders: tuple[SeedFinder, ...]) -> RadioResult:
+        neighbours = LocalNeighbours(index, finders=finders)
+        gen = Item2VecGenerator(GeneratorDeps(pool=pool, catalog=None), neighbours=neighbours)
+        return gen.generate(uuid.uuid4(), seed)
+
+    known_radio, forced = radio(DEFAULT_FINDERS), radio(STAND_IN_FINDERS)
+
+    assert known_radio.seed_strategy == "direct"
+    assert forced.seed_strategy == "fallback_artist"
+    # the artist's other songs, not the seed, make the stand-in: it sounds like them
+    assert not [s for s in stored(db, forced.tracks) if s.title.startswith("Odd ")]
+    measured = measure_stand_in(SeedContext(db, seed, index, FALLBACKS), STAND_IN_FINDERS)
+    assert measured.strategy == "fallback_artist"
+    assert measured.closeness == pytest.approx(cosine(c, index.mean_vector(np.asarray(own))))
+    assert measured.closeness is not None and measured.closeness < 0.5
+
+    unknown = world.app_song("Unknown", "Own Artist 0", apple_id=f"unknown-{world.tag}")
+    measured = measure_stand_in(SeedContext(db, unknown, index, FALLBACKS), STAND_IN_FINDERS)
+    assert measured == StandIn("fallback_artist", None)
+
+    nobody = world.app_song("Lost", "Nobody", apple_id=f"lost-{world.tag}")
+    measured = measure_stand_in(SeedContext(db, nobody, index, FALLBACKS), STAND_IN_FINDERS)
+    assert measured == StandIn(None, None)
+
+
+FALLBACKS = Fallbacks(10, 50)
+
+
+def cosine(a: Any, b: Any) -> float:
+    assert b is not None
+    return float(np.dot(a, b) / (np.linalg.norm(a) * np.linalg.norm(b)))
+
+
+def test_a_stand_in_leaves_out_every_row_that_is_the_seed(
+    world: World, db: psycopg.Connection, tmp_path: Path
+) -> None:
+    a, c = direction(world.rng), direction(world.rng)
+    own = world.cluster("Own", a, 5, artists=1)  # "Own Artist 0 <tag>"
+    isrc = f"QZ{world.tag}".upper()
+    seed_row = world.item("Seed", "Own Artist 0", c, isrc=isrc)
+    apple_id = world.items[seed_row]["apple_id"]
+    # a merged recording on the same Apple song, and another release with the same ISRC
+    merged = world.item("Seed", "Own Artist 0", c, apple_id=apple_id)
+    twin = world.item("Seed (Remaster)", "Own Artist 0", c, isrc=isrc)
+    seed = world.app_song("Seed", "Own Artist 0", mbid=world.items[seed_row]["key"])
+    index = SongIndex.load(write_index(tmp_path / "index", world.items, world.vectors))
+
+    ctx = SeedContext(db, seed, index, FALLBACKS)
+    measured = measure_stand_in(ctx, STAND_IN_FINDERS)
+
+    assert sorted(ctx.own_rows().tolist()) == [seed_row, merged, twin]
+    assert measured.closeness == pytest.approx(cosine(c, index.mean_vector(np.asarray(own))))
+
+
+def test_a_normal_fallback_radio_uses_the_same_vector_as_before(
+    world: World, db: psycopg.Connection, tmp_path: Path
+) -> None:
+    a = direction(world.rng)
+    world.cluster("Own", a, 5, artists=1)
+    seed = world.app_song("New Single", "Own Artist 0", apple_id=f"new-{world.tag}")
+    index = SongIndex.load(write_index(tmp_path / "index", world.items, world.vectors))
+
+    found = LocalNeighbours(index).query_vector(db, seed, FALLBACKS)
+
+    assert found is not None
+    strategy, vector = found
+    assert strategy == "fallback_artist"
+    expected = index.mean_vector(index.artist_rows(artist=f"Own Artist 0 {world.tag}"))
+    np.testing.assert_array_equal(vector, expected)
+
+
+def test_the_stand_in_method_builds_with_the_stand_in_finders(
+    world: World, pool: ConnectionPool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    world.cluster("Near", direction(world.rng), 3)
+    folder = write_index(tmp_path / "index", world.items, world.vectors)
+    monkeypatch.setenv("ITEM2VEC_INDEX_DIR", str(folder))
+    deps = GeneratorDeps(pool=pool, catalog=None)
+
+    forced, plain = stand_in.METHOD.build(deps), baseline.METHOD.build(deps)
+
+    assert has_local_index()
+    assert isinstance(forced, Item2VecGenerator) and isinstance(plain, Item2VecGenerator)
+    assert isinstance(forced._neighbours, LocalNeighbours)
+    assert forced._neighbours.finders == STAND_IN_FINDERS
+    assert isinstance(plain._neighbours, LocalNeighbours)
+    assert plain._neighbours.finders == DEFAULT_FINDERS
+
+
+def test_other_seed_finders_need_the_local_index() -> None:
+    with pytest.raises(ValueError, match="ITEM2VEC_INDEX_DIR"):
+        neighbours_from(Item2VecSettings(index_dir=None), STAND_IN_FINDERS)

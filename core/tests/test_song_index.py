@@ -57,6 +57,11 @@ def test_rows_matching_apple_ids_and_mbids(index: SongIndex) -> None:
     assert index.rows_matching().tolist() == []
 
 
+def test_rows_matching_isrcs(index: SongIndex) -> None:
+    assert index.rows_matching(isrcs=["qzhn51943257", "GBAAA2000002"]).tolist() == [0, 1]
+    assert index.rows_matching(isrcs=["nope"], apple_ids=["a4"]).tolist() == [4]
+
+
 def test_artist_rows_by_mbid_or_by_name(index: SongIndex) -> None:
     assert index.artist_rows(artist_mbid="art1").tolist() == [0, 2]
     assert index.artist_rows(artist="ODEAL").tolist() == [0, 2, 3]

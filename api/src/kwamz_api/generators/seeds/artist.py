@@ -16,7 +16,7 @@ def same_artist(ctx: SeedContext) -> FoundSeed | None:
     rows = index.artist_rows(artist_mbid=str(artist_mbid)) if artist_mbid else None
     if rows is None or len(rows) == 0:
         rows = index.artist_rows(artist=ctx.seed.artist)
-    mean = index.mean_vector(rows)
+    mean = ctx.mean(rows)
     return FoundSeed("fallback_artist", mean) if mean is not None else None
 
 
@@ -42,8 +42,6 @@ def _artists_mean(ctx: SeedContext, artists: list[UUID]) -> Vector | None:
     """The mean over these artists of each artist's mean song."""
     index = ctx.index
     means = [
-        m
-        for a in artists
-        if (m := index.mean_vector(index.artist_rows(artist_mbid=str(a)))) is not None
+        m for a in artists if (m := ctx.mean(index.artist_rows(artist_mbid=str(a)))) is not None
     ]
     return np.mean(means, axis=0).astype(np.float32) if means else None

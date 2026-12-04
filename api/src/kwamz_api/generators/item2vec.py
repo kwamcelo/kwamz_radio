@@ -42,6 +42,7 @@ from kwamz_api.generators.neighbours import (
     Neighbours,
     PgNeighbours,
 )
+from kwamz_api.generators.seeds import SeedFinder
 from kwamz_core.radio import RADIO_LENGTH, GeneratorDeps, RadioGenerator, RadioResult, SeedStrategy
 from kwamz_core.song_index import SongIndex
 from kwamz_core.songs import Song, SongId, get_songs
@@ -149,9 +150,19 @@ def _load_index(folder: Path) -> SongIndex:
     return index
 
 
-def neighbours_from(settings: Item2VecSettings) -> Neighbours:
-    if settings.index_dir is not None:
-        return LocalNeighbours(_load_index(settings.index_dir.resolve()))
+def local_index(settings: Item2VecSettings) -> SongIndex | None:
+    return _load_index(settings.index_dir.resolve()) if settings.index_dir is not None else None
+
+
+def neighbours_from(
+    settings: Item2VecSettings, finders: Sequence[SeedFinder] | None = None
+) -> Neighbours:
+    """The local index when there is one, else the database. Other seed finders than the
+    default ones need the local index."""
+    if (index := local_index(settings)) is not None:
+        return LocalNeighbours(index, finders) if finders is not None else LocalNeighbours(index)
+    if finders is not None:
+        raise ValueError("these seed finders need the local song index (ITEM2VEC_INDEX_DIR)")
     return PgNeighbours()
 
 

@@ -1,10 +1,11 @@
 """The seed itself is in the model: found by MBID, Apple ID or ISRC ("direct")."""
 
 from kwamz_api.generators.lookups import parse_uuid
-from kwamz_api.generators.seeds import FoundSeed, SeedContext
+from kwamz_api.generators.seeds import FoundSeed, SeedContext, finds_seed_itself
 from kwamz_core.resolver import ResolvedSong, upsert_resolved_song
 
 
+@finds_seed_itself
 def in_index(ctx: SeedContext) -> FoundSeed | None:
     seed, index = ctx.seed, ctx.index
     row = index.row_for(

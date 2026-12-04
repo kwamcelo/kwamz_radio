@@ -5,6 +5,11 @@ One check = one seed, one radio per method (in random order, shown only as "Radi
 once and counts for each. Each check is one JSON file in `folder` (data/radio-checks by
 default, git-ignored): which method made which radio, the songs in order, how many each
 radio couldn't find, and the votes. Nothing here touches likes, bans or listening events.
+
+A forced stand-in method's radio also saves `stand_in_closeness`: the cosine similarity
+of its stand-in to the seed's own vector (null when the model doesn't know the seed), and
+a null `seed_strategy` when it found no stand-in at all. Like the method, these stay in
+the file and never reach the app. Without the local index, forced stand-ins are left out.
 """
 
 import json
@@ -20,7 +25,12 @@ from uuid import UUID, uuid4
 
 import psycopg
 
-from kwamz_api.generators.methods import RadioMethod
+from kwamz_api.generators.methods import (
+    MeasureStandIn,
+    RadioMethod,
+    has_local_index,
+    measure_on_local_index,
+)
 from kwamz_core.radio import GeneratorDeps, RadioGenerator
 from kwamz_core.songs import Song, SongId, get_songs
 
@@ -59,11 +69,17 @@ class RadioChecks:
         deps: GeneratorDeps,
         methods: Mapping[str, RadioMethod],
         shuffle: Callable[[list[str]], None] = random.shuffle,
+        measure: MeasureStandIn = measure_on_local_index,
+        index_available: Callable[[], bool] = has_local_index,
     ) -> None:
         self._folder = folder
         self._deps = deps
-        self._methods = dict(methods)
+        # Forced stand-ins need the local index: without one, a check leaves them out.
+        self._methods = {
+            name: m for name, m in methods.items() if m.stand_in is None or index_available()
+        }
         self._shuffle = shuffle
+        self._measure = measure
         self._generators: dict[str, RadioGenerator] = {}
         self._lock = threading.Lock()
 
@@ -90,16 +106,21 @@ class RadioChecks:
             )
             tracks = list(dict.fromkeys(t for t in result.tracks if t not in exclude))
             tracks = [t for t in tracks if t != seed.id][:songs_per_radio]
-            radios.append(
-                {
-                    "label": f"Radio {i}",
-                    "method": name,
-                    "model_version": result.model_version,
-                    "seed_strategy": result.seed_strategy,
-                    "songs": [str(t) for t in tracks],
-                    "short_by": songs_per_radio - len(tracks),
-                }
-            )
+            radio: dict[str, Any] = {
+                "label": f"Radio {i}",
+                "method": name,
+                "model_version": result.model_version,
+                "seed_strategy": result.seed_strategy,
+                "songs": [str(t) for t in tracks],
+                "short_by": songs_per_radio - len(tracks),
+            }
+            if (finders := self._methods[name].stand_in) is not None:
+                stand_in = self._measure(conn, seed, finders)
+                if stand_in.strategy is None:
+                    radio["seed_strategy"] = None  # no stand-in at all
+                closeness = stand_in.closeness
+                radio["stand_in_closeness"] = None if closeness is None else round(closeness, 4)
+            radios.append(radio)
         ids = {UUID(s) for r in radios for s in r["songs"]}
         songs = get_songs(conn, ids)
         record = {
