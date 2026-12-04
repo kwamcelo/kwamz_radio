@@ -5,9 +5,10 @@
 - `LocalNeighbours`: the local song index (`kwamz_core.song_index`) with every model
   song. A picked song gets its `songs` row only when a radio uses it, so the database
   stays small however many songs the model knows. Its query vector comes from the
-  seed finders in `kwamz_api.generators.seeds`, tried in order. With an `AppleSearch`,
-  the nearest songs the index has no Apple ID for are looked up on Apple Music by
-  artist + title, and those found join the candidates.
+  seed finders in `kwamz_api.generators.seeds`, tried in order (with the owner's
+  playlists, when loaded, for the owner's radios). With an `AppleSearch`, the nearest
+  songs the index has no Apple ID for are looked up on Apple Music by artist + title,
+  and those found join the candidates.
 
 Both answer the same three questions: the query vector for a seed (its own, else a
 fallback), the playable songs nearest to a vector, and the `songs` ids of the picks.
@@ -30,6 +31,7 @@ from kwamz_api.generators.lookups import parse_uuid
 from kwamz_api.generators.seeds import (
     DEFAULT_FINDERS,
     Fallbacks,
+    Personal,
     SeedContext,
     SeedFinder,
     find_seed,
@@ -61,7 +63,11 @@ class Neighbours(Protocol):
     def model_version(self, conn: psycopg.Connection) -> str: ...
 
     def query_vector(
-        self, conn: psycopg.Connection, seed: Song, fallbacks: Fallbacks
+        self,
+        conn: psycopg.Connection,
+        seed: Song,
+        fallbacks: Fallbacks,
+        user_id: UUID | None = None,
     ) -> tuple[SeedStrategy, Vector] | None: ...
 
     def nearest(
@@ -103,7 +109,11 @@ class PgNeighbours:
         return active_model(conn) or NO_MODEL
 
     def query_vector(
-        self, conn: psycopg.Connection, seed: Song, fallbacks: Fallbacks
+        self,
+        conn: psycopg.Connection,
+        seed: Song,
+        fallbacks: Fallbacks,
+        user_id: UUID | None = None,
     ) -> tuple[SeedStrategy, Vector] | None:
         direct = _vector(
             _scalar(
@@ -221,13 +231,16 @@ class LocalNeighbours:
         finders: Sequence[SeedFinder] = DEFAULT_FINDERS,
         search: AppleSearch | None = None,
         search_neighbours: int = 0,
+        personal: Personal | None = None,
     ) -> None:
         """With `search`, up to `search_neighbours` of the nearest songs without an
-        Apple ID are looked up per radio (see `searched`)."""
+        Apple ID are looked up per radio (see `searched`). `personal`: the owner's
+        playlists, for the owner's radios."""
         self.index = index
         self.finders = finders
         self.search = search
         self.search_neighbours = search_neighbours
+        self.personal = personal
         # Stand-in ids for candidates without a `songs` row, stable per index row.
         self._namespace = uuid.uuid5(uuid.NAMESPACE_URL, f"kwamz-index:{index.version}")
 
@@ -235,9 +248,14 @@ class LocalNeighbours:
         return self.index.version
 
     def query_vector(
-        self, conn: psycopg.Connection, seed: Song, fallbacks: Fallbacks
+        self,
+        conn: psycopg.Connection,
+        seed: Song,
+        fallbacks: Fallbacks,
+        user_id: UUID | None = None,
     ) -> tuple[SeedStrategy, Vector] | None:
-        found = find_seed(SeedContext(conn, seed, self.index, fallbacks), self.finders)
+        ctx = SeedContext(conn, seed, self.index, fallbacks, user_id, self.personal)
+        found = find_seed(ctx, self.finders)
         return (found.strategy, found.vector) if found is not None else None
 
     def _excluded(

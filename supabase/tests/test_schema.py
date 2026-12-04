@@ -5,6 +5,8 @@ import psycopg
 import pytest
 from psycopg import errors, sql
 
+from kwamz_core.radio import SEED_STRATEGIES
+
 EXPECTED_TABLES = {
     "users",
     "songs",
@@ -124,6 +126,11 @@ def test_deleting_a_radio_deletes_its_tracks(conn: psycopg.Connection) -> None:
         "select count(*) from radio_tracks where radio_id = %s", (radio_id,)
     ).fetchone()
     assert count == (0,)
+
+
+def test_seed_strategy_matches_the_generator_contract(conn: psycopg.Connection) -> None:
+    row = conn.execute("select enum_range(null::seed_strategy)::text[]").fetchone()
+    assert row is not None and set(row[0]) == SEED_STRATEGIES
 
 
 # --- model_versions --------------------------------------------------------
