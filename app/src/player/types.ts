@@ -9,7 +9,9 @@ export type PlayerStatus = "idle" | "playing" | "paused" | "stopped";
 export type PlayerEvent =
   | { type: "status"; status: PlayerStatus }
   /** The song now at the head of the queue (null when the queue is empty or ended). */
-  | { type: "track"; songId: string | null };
+  | { type: "track"; songId: string | null }
+  /** The loaded queue changed (see `queued()`). */
+  | { type: "queue" };
 
 export interface Player {
   readonly provider: PlaybackProvider;
@@ -27,6 +29,8 @@ export interface Player {
   seek(positionMs: number): Promise<void>;
   next(): Promise<void>;
   positionMs(): number;
+  /** The loaded queue, in play order (what `load` and `append` accepted). */
+  queued(): readonly Song[];
   /**
    * Adds the song to the user's own library on this provider, if the provider has one
    * (Apple Music does; YouTube doesn't). Can't be undone from the app.

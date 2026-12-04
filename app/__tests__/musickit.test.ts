@@ -124,5 +124,58 @@ test("append adds playable songs to the end of the queue and reports them by son
   expect(mock.setQueue).toHaveBeenCalledTimes(1); // the playing queue isn't replaced
   expect(added).toEqual([b]);
   listeners.onNowPlayingChange({ appleId: b.apple_id } as never);
-  expect(events).toEqual([{ type: "track", songId: b.id }]);
+  expect(events).toEqual([{ type: "queue" }, { type: "track", songId: b.id }]);
+});
+
+test("queued() lists what load and append accepted, in play order", async () => {
+  const a = song("A");
+  const gone = song("Not in storefront");
+  const b = song("B");
+  const { native } = fakeNative({
+    setQueue: jest.fn(async (ids: string[]) => ids.filter((id) => id !== gone.apple_id)),
+  });
+  const player = new MusicKitPlayer(native);
+  expect(player.queued()).toEqual([]);
+
+  await player.load([a, gone], 0);
+  await player.append([b]);
+
+  expect(player.queued()).toEqual([a, b]);
+});
+
+test("the new song is known by id while the queue is still being set", async () => {
+  const a = song("A");
+  const events: PlayerEvent[] = [];
+  const { native, listeners } = fakeNative({
+    // The native player announces the new song before setQueue resolves.
+    setQueue: jest.fn(async (ids: string[]) => {
+      listeners.onNowPlayingChange({ appleId: a.apple_id } as never);
+      return ids;
+    }),
+  });
+  const player = new MusicKitPlayer(native);
+  player.subscribe((e) => events.push(e));
+
+  await player.load([a], 0);
+
+  expect(events).toEqual([{ type: "queue" }, { type: "track", songId: a.id }, { type: "queue" }]);
+});
+
+test("if setQueue fails, the queue that was loaded is kept", async () => {
+  const a = song("A");
+  const b = song("B");
+  const { native, mock, listeners } = fakeNative();
+  const player = new MusicKitPlayer(native);
+  await player.load([a], 0);
+  const events: PlayerEvent[] = [];
+  player.subscribe((e) => events.push(e));
+  (mock.setQueue as jest.Mock).mockRejectedValueOnce(new Error("network"));
+
+  await expect(player.load([b], 0)).rejects.toThrow("network");
+
+  expect(player.queued()).toEqual([a]);
+  listeners.onNowPlayingChange({ appleId: a.apple_id } as never);
+  expect(events.at(-1)).toEqual({ type: "track", songId: a.id });
+  listeners.onNowPlayingChange({ appleId: b.apple_id } as never);
+  expect(events.at(-1)).toEqual({ type: "track", songId: null });
 });

@@ -4,6 +4,7 @@ import { ActivityIndicator, View } from "react-native";
 import { SafeAreaProvider } from "react-native-safe-area-context";
 
 import { createApiClient } from "../api/client";
+import { MiniPlayerHost } from "../components/MiniPlayer";
 import { ApiProvider } from "../api/context";
 import { AuthProvider } from "../auth/context";
 import { getAccessToken, useSupabaseAuth } from "../auth/supabase";
@@ -49,7 +50,7 @@ export default function RootLayout() {
           <PlayerProvider player={player}>
             {auth.userId ? (
               <SessionProvider userId={auth.userId} api={api} player={player}>
-                {stack}
+                <MiniPlayerHost>{stack}</MiniPlayerHost>
               </SessionProvider>
             ) : (
               stack
