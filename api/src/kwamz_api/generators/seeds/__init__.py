@@ -182,8 +182,13 @@ def measure_stand_in(ctx: SeedContext, finders: Sequence[SeedFinder]) -> StandIn
     """The stand-in these finders make, and how close it is to the seed's own vector."""
     if (found := find_seed(ctx, finders)) is None:
         return StandIn(None, None)
+    return StandIn(found.strategy, closeness_to_seed(ctx, found.vector))
+
+
+def closeness_to_seed(ctx: SeedContext, vector: Vector) -> float | None:
+    """Cosine similarity of `vector` to the seed's own; None if the model lacks the seed."""
     if (own := ctx.own_row()) is None:
-        return StandIn(found.strategy, None)
-    a, b = ctx.index.vector(own), found.vector
-    norms = float(np.linalg.norm(a) * np.linalg.norm(b))
-    return StandIn(found.strategy, float(np.dot(a, b) / norms) if norms > 0 else None)
+        return None
+    a = ctx.index.vector(own)
+    norms = float(np.linalg.norm(a) * np.linalg.norm(vector))
+    return float(np.dot(a, vector) / norms) if norms > 0 else None

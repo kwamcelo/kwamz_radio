@@ -5,6 +5,7 @@ Index rows are synthetic clusters (see test_item2vec_generator); each test write
 own index and uses its own Apple IDs, so tests sharing the database stay apart.
 """
 
+import json
 import math
 import random
 import threading
@@ -29,7 +30,9 @@ from kwamz_api.generators.item2vec import (
 )
 from kwamz_api.generators.methods import (
     NoFill,
+    RadioMethod,
     baseline,
+    forced_stand_in,
     has_local_index,
     has_personal,
     stand_in,
@@ -50,6 +53,7 @@ from kwamz_api.generators.seeds import (
     measure_stand_in,
 )
 from kwamz_api.generators.seeds import personal as personal_finder
+from kwamz_api.radio_checks import RadioChecks
 from kwamz_core.embeddings import EMBEDDING_DIM
 from kwamz_core.personal import PersonalPlaylists
 from kwamz_core.radio import GeneratorDeps, RadioGenerator, RadioResult
@@ -560,6 +564,97 @@ def test_a_forced_stand_in_skips_a_seed_found_by_name(
 def test_other_seed_finders_need_the_local_index() -> None:
     with pytest.raises(ValueError, match="ITEM2VEC_INDEX_DIR"):
         neighbours_from(Item2VecSettings(index_dir=None), finders=STAND_IN_FINDERS)
+
+
+class SpyNeighbours(LocalNeighbours):
+    """Records every query vector a radio starts from."""
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self.used: list[tuple[str, Any]] = []
+
+    def query_vector(self, *args: Any, **kwargs: Any) -> Any:
+        found = super().query_vector(*args, **kwargs)
+        if found is not None:
+            self.used.append(found)
+        return found
+
+
+def check_service(
+    folder: Path, pool: ConnectionPool, index: SongIndex, with_baseline: bool
+) -> tuple[RadioChecks, list[SpyNeighbours]]:
+    """A check with a real forced stand-in radio (and a real baseline one first in the
+    shuffled order, when asked), on this index."""
+    spies: list[SpyNeighbours] = []
+
+    def forced(deps: GeneratorDeps, finders: Any) -> RadioGenerator:
+        spies.append(SpyNeighbours(index, finders=finders))
+        return Item2VecGenerator(deps, Item2VecSettings(), fill=NoFill(), neighbours=spies[-1])
+
+    def plain(deps: GeneratorDeps) -> RadioGenerator:
+        neighbours = LocalNeighbours(index)
+        return Item2VecGenerator(deps, Item2VecSettings(), fill=NoFill(), neighbours=neighbours)
+
+    methods = {"forced": forced_stand_in("forced", "test", forced, available=lambda: True)}
+    if with_baseline:
+        methods = {"baseline": RadioMethod("baseline", "test", plain), **methods}
+    deps = GeneratorDeps(pool=pool, catalog=None)
+    return RadioChecks(folder, deps, methods, shuffle=lambda _names: None), spies
+
+
+def forced_radio(folder: Path, check: Any) -> dict[str, Any]:
+    record = json.loads((folder / f"{check.id}.json").read_text())
+    return next(r for r in record["radios"] if r["method"] == "forced")
+
+
+def test_a_check_records_the_stand_in_its_radio_started_from(
+    world: World, pool: ConnectionPool, db: psycopg.Connection, tmp_path: Path
+) -> None:
+    a, c = direction(world.rng), direction(world.rng)
+    world.cluster("Own", a, 5, artists=1)
+    world.cluster("Near", a, 25)
+    seed_row = world.item("Seed", "Own Artist 0", c)
+    seed = world.app_song("Seed", "Own Artist 0", apple_id=world.items[seed_row]["apple_id"])
+    index = SongIndex.load(write_index(tmp_path / "index", world.items, world.vectors))
+    service, spies = check_service(tmp_path / "checks", pool, index, with_baseline=False)
+
+    check = service.create(db, uuid.uuid4(), seed, 20, frozenset())
+
+    radio = forced_radio(tmp_path / "checks", check)
+    [(strategy, vector)] = spies[0].used
+    assert radio["seed_strategy"] == strategy == "fallback_artist"
+    assert radio["stand_in_closeness"] == round(cosine(c, vector), 4)
+
+
+def test_a_stand_in_radio_is_the_same_whether_or_not_baseline_ran(
+    world: World, pool: ConnectionPool, db: psycopg.Connection, tmp_path: Path
+) -> None:
+    a, b = direction(world.rng), direction(world.rng)
+    mbid = str(uuid.uuid4())
+    # The seed artist's songs: by MBID they sound like "Near", by name also like "Far".
+    world.cluster("Own", a, 5, artists=1, artist_mbid=mbid, apple_id=None)
+    world.cluster("Own", b, 5, artists=1, apple_id=None)
+    world.cluster("Near", a, 25)
+    world.cluster("Far", b, 25)
+    seed_row = world.item("Seed", "Own Artist 0", direction(world.rng), artist_mbid=mbid)
+    # As the app has it: an Apple ID, no MBIDs. A baseline radio links the model's MBIDs
+    # onto this row, after which the artist is found by MBID instead of by name.
+    seed = world.app_song("Seed", "Own Artist 0", apple_id=world.items[seed_row]["apple_id"])
+    index = SongIndex.load(write_index(tmp_path / "index", world.items, world.vectors))
+    folder = tmp_path / "checks"
+
+    def forced_songs(with_baseline: bool) -> list[str]:
+        service, _ = check_service(folder, pool, index, with_baseline)
+        return forced_radio(folder, service.create(db, uuid.uuid4(), seed, 20, frozenset()))[
+            "songs"
+        ]
+
+    alone = forced_songs(with_baseline=False)
+    with_baseline = forced_songs(with_baseline=True)  # baseline is "Radio 1"
+    after_the_link = forced_songs(with_baseline=False)
+
+    assert with_baseline == alone
+    assert after_the_link != alone  # the link does change a stand-in: order matters
 
 
 class FakeApple:

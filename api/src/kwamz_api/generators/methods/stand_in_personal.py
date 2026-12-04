@@ -2,7 +2,13 @@
 playlists with the seed, then the same fallbacks. Only for the owner's checks, and only
 when the playlists are configured (ITEM2VEC_PERSONAL_*)."""
 
-from kwamz_api.generators.methods import baseline, forced_stand_in, has_personal, stand_in
+from kwamz_api.generators.methods import (
+    baseline,
+    forced_stand_in,
+    has_personal,
+    is_personal_owner,
+    stand_in,
+)
 from kwamz_api.generators.seeds import personal
 
 FINDERS = (personal.playlist_stand_in, *stand_in.FINDERS)
@@ -13,4 +19,5 @@ METHOD = forced_stand_in(
     baseline.build,
     FINDERS,
     available=has_personal,
+    for_user=is_personal_owner,
 )

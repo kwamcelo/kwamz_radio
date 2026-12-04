@@ -22,10 +22,17 @@ from kwamz_api.generators.seeds import STAND_IN_FINDERS, SeedFinder, StandIn
 from kwamz_core.radio import RADIO_LENGTH, GeneratorDeps, RadioGenerator, RadioResult
 from kwamz_core.songs import Song, SongId
 
-type MeasureStandIn = Callable[[psycopg.Connection, Song, UUID, RadioGenerator], StandIn]
+type RunForced = Callable[
+    [psycopg.Connection, RadioGenerator, UUID, Song, int, frozenset[SongId]],
+    tuple[RadioResult, StandIn | None],
+]
 
 
 def _always() -> bool:
+    return True
+
+
+def _anyone(_user_id: UUID) -> bool:
     return True
 
 
@@ -38,6 +45,8 @@ class RadioMethod:
     stand_in: Sequence[SeedFinder] | None = None
     # Whether the method can be built here; checks leave it out otherwise.
     available: Callable[[], bool] = _always
+    # Whether it applies to this user's checks (e.g. only the owner's playlists).
+    for_user: Callable[[UUID], bool] = _anyone
 
 
 def has_local_index() -> bool:
@@ -55,32 +64,56 @@ def has_personal() -> bool:
     return settings.index_dir is not None and personal_from(settings) is not None
 
 
+def is_personal_owner(user_id: UUID) -> bool:
+    """Whether these are the owner's checks (ITEM2VEC_PERSONAL_OWNER)."""
+    from kwamz_api.generators.item2vec import Item2VecSettings
+
+    return Item2VecSettings().personal_owner == user_id
+
+
 def forced_stand_in(
     name: str,
     description: str,
     build: Callable[[GeneratorDeps, Sequence[SeedFinder]], RadioGenerator],
     finders: Sequence[SeedFinder] = STAND_IN_FINDERS,
     available: Callable[[], bool] = has_local_index,
+    for_user: Callable[[UUID], bool] = _anyone,
 ) -> RadioMethod:
     """A method built with these finders only (never the seed itself)."""
     return RadioMethod(
-        name, description, lambda deps: build(deps, finders), stand_in=finders, available=available
+        name,
+        description,
+        lambda deps: build(deps, finders),
+        stand_in=finders,
+        available=available,
+        for_user=for_user,
     )
 
 
-def measure_generator(
-    conn: psycopg.Connection, seed: Song, user_id: UUID, generator: RadioGenerator
-) -> StandIn:
-    """The stand-in a forced item2vec generator made for this seed and user (same index,
-    finders and personal playlists), and its closeness to the seed's own vector."""
+def run_and_measure(
+    conn: psycopg.Connection,
+    generator: RadioGenerator,
+    user_id: UUID,
+    seed: Song,
+    n: int,
+    exclude: frozenset[SongId],
+) -> tuple[RadioResult, StandIn | None]:
+    """A forced radio, and the stand-in it actually started from with its closeness to
+    the seed's own vector. The stand-in is None when it couldn't be measured (not an
+    item2vec generator on the local index)."""
     from kwamz_api.generators.item2vec import Item2VecGenerator
     from kwamz_api.generators.neighbours import LocalNeighbours
 
-    if isinstance(generator, Item2VecGenerator) and isinstance(
-        neighbours := generator.neighbours, LocalNeighbours
+    if not (
+        isinstance(generator, Item2VecGenerator)
+        and isinstance(neighbours := generator.neighbours, LocalNeighbours)
     ):
-        return neighbours.measure_stand_in(conn, seed, generator.fallbacks, user_id)
-    return StandIn(None, None)
+        return generator.generate(user_id, seed, n=n, exclude=exclude), None
+    result, query = generator.generate_traced(user_id, seed, n=n, exclude=exclude)
+    if query is None:
+        return result, StandIn(None, None)
+    closeness = neighbours.closeness(conn, seed, query.vector, generator.fallbacks)
+    return result, StandIn(query.strategy, closeness)
 
 
 class NoFill:

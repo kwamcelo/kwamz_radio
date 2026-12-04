@@ -35,6 +35,7 @@ from kwamz_api.generators.seeds import (
     SeedContext,
     SeedFinder,
     StandIn,
+    closeness_to_seed,
     find_seed,
     measure_stand_in,
 )
@@ -266,9 +267,15 @@ class LocalNeighbours:
         fallbacks: Fallbacks,
         user_id: UUID | None = None,
     ) -> StandIn:
-        """For radio checks: the stand-in these finders make for this seed and user, and
-        how close it is to the seed's own vector (`seeds.measure_stand_in`)."""
+        """The stand-in these finders make for this seed and user, and how close it is to
+        the seed's own vector (`seeds.measure_stand_in`)."""
         return measure_stand_in(self._context(conn, seed, fallbacks, user_id), self.finders)
+
+    def closeness(
+        self, conn: psycopg.Connection, seed: Song, vector: Vector, fallbacks: Fallbacks
+    ) -> float | None:
+        """For radio checks: how close a radio's query vector is to the seed's own."""
+        return closeness_to_seed(self._context(conn, seed, fallbacks, None), vector)
 
     def _context(
         self, conn: psycopg.Connection, seed: Song, fallbacks: Fallbacks, user_id: UUID | None

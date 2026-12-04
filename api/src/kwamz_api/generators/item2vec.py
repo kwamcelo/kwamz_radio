@@ -56,7 +56,7 @@ from kwamz_api.generators.neighbours import (
     Neighbours,
     PgNeighbours,
 )
-from kwamz_api.generators.seeds import DEFAULT_FINDERS, Personal, SeedFinder
+from kwamz_api.generators.seeds import DEFAULT_FINDERS, FoundSeed, Personal, SeedFinder
 from kwamz_api.generators.seeds.personal import MIN_GROUP
 from kwamz_core.personal import PersonalPlaylists
 from kwamz_core.radio import (
@@ -291,18 +291,28 @@ class Item2VecGenerator:
         n: int = RADIO_LENGTH,
         exclude: frozenset[SongId] = frozenset(),
     ) -> RadioResult:
+        return self.generate_traced(user_id, seed, n, exclude)[0]
+
+    def generate_traced(
+        self,
+        user_id: UUID,
+        seed: Song,
+        n: int = RADIO_LENGTH,
+        exclude: frozenset[SongId] = frozenset(),
+    ) -> tuple[RadioResult, FoundSeed | None]:
+        """`generate`, plus the query vector the radio started from (None: none found)."""
         strategy: SeedStrategy | None = None
+        query: FoundSeed | None = None
         picked: list[Candidate] = []
         s = self._settings
         exclude = exclude | {seed.id}
         with self._pool.connection() as conn:
             version = f"{self._neighbours.model_version(conn)}+{RERANKER_VERSION}"
             self.version = version
-            found = self._neighbours.query_vector(
-                conn, seed, Fallbacks(s.fallback_artists, s.fallback_songs), user_id
-            )
+            found = self._neighbours.query_vector(conn, seed, self.fallbacks, user_id)
             if found is not None:
                 strategy, vector = found
+                query = FoundSeed(strategy, vector)
                 affinity = self._affinity(conn, user_id)
                 candidates = self._neighbours.nearest(conn, vector, exclude, s.candidates)
                 # Once per radio: the widened pass below reuses what Apple search found.
@@ -321,9 +331,10 @@ class Item2VecGenerator:
             tracks = self._fill_up(user_id, seed, n, exclude, picked)
         # Nothing in item2vec space to go on: the radio is the dummy's, which starts from
         # the seed's artist.
-        return RadioResult(
+        result = RadioResult(
             tracks=tracks, seed_strategy=strategy or "fallback_artist", model_version=version
         )
+        return result, query
 
     def _fill_up(
         self,
