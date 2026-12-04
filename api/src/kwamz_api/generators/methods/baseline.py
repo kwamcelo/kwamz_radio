@@ -9,11 +9,11 @@ from kwamz_core.radio import GeneratorDeps, RadioGenerator
 
 
 def build(deps: GeneratorDeps, finders: Sequence[SeedFinder] | None = None) -> RadioGenerator:
-    """With `finders`, the seed's query vector comes only from those (local index only)."""
+    """With `finders`, the seed's query vector comes only from those (local index only).
+    Apple search (deps.catalog) and the owner's playlists are wired in either way."""
     settings = Item2VecSettings()
-    return Item2VecGenerator(
-        deps, settings, fill=NoFill(), neighbours=neighbours_from(settings, finders)
-    )
+    neighbours = neighbours_from(settings, deps.catalog, finders)
+    return Item2VecGenerator(deps, settings, fill=NoFill(), neighbours=neighbours)
 
 
 METHOD = RadioMethod("baseline", "item2vec neighbours, re-ranked, no fill", build)

@@ -16,7 +16,9 @@ from kwamz_core.song_index import (
     ITEMS_FILE,
     ITEMS_SCHEMA,
     META_FILE,
+    NAMES_FILE,
     VECTORS_FILE,
+    name_table,
 )
 
 ITEM_DEFAULTS: dict[str, Any] = {
@@ -32,9 +34,11 @@ def write_index(
     *,
     isrcs: Sequence[tuple[str, int]] = (),
     version: str = "item2vec-test",
+    names: bool = True,
 ) -> Path:
     """`items` need a "key"; other columns default (ITEM_DEFAULTS). Each item's own
-    "isrc" is listed in isrcs.parquet too, plus any extra (isrc, row) pairs."""
+    "isrc" is listed in isrcs.parquet too, plus any extra (isrc, row) pairs. `names=False`
+    leaves out names.parquet, like an index built before it existed."""
     folder.mkdir(parents=True, exist_ok=True)
     rows = [ITEM_DEFAULTS | item for item in items]
     pq.write_table(pa.Table.from_pylist(rows, schema=ITEMS_SCHEMA), folder / ITEMS_FILE)
@@ -45,6 +49,8 @@ def write_index(
         ),
         folder / ISRCS_FILE,
     )
+    if names:
+        pq.write_table(name_table(r["title"] for r in rows), folder / NAMES_FILE)
     np.save(folder / VECTORS_FILE, np.asarray(vectors, dtype=np.float32))
     (folder / META_FILE).write_text(json.dumps({"version": version, "storefront": "ca"}))
     return folder

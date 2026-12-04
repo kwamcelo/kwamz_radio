@@ -7,8 +7,10 @@ own index and uses its own Apple IDs, so tests sharing the database stay apart.
 
 import math
 import random
+import threading
+import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 from typing import Any
 
@@ -18,8 +20,21 @@ import pytest
 from psycopg import sql
 from psycopg_pool import ConnectionPool
 
-from kwamz_api.generators.item2vec import Item2VecGenerator, Item2VecSettings, neighbours_from
-from kwamz_api.generators.methods import NoFill, baseline, has_local_index, stand_in
+from kwamz_api.generators.apple_search import AppleSearch, SearchCache
+from kwamz_api.generators.item2vec import (
+    Item2VecGenerator,
+    Item2VecSettings,
+    close_searches,
+    neighbours_from,
+)
+from kwamz_api.generators.methods import (
+    NoFill,
+    baseline,
+    has_local_index,
+    has_personal,
+    stand_in,
+    stand_in_personal,
+)
 from kwamz_api.generators.neighbours import LocalNeighbours, PgNeighbours
 from kwamz_api.generators.seeds import (
     DEFAULT_FINDERS,
@@ -29,13 +44,17 @@ from kwamz_api.generators.seeds import (
     SeedContext,
     SeedFinder,
     StandIn,
+    by_name,
+    is_seed_itself,
     known,
     measure_stand_in,
 )
+from kwamz_api.generators.seeds import personal as personal_finder
 from kwamz_core.embeddings import EMBEDDING_DIM
+from kwamz_core.personal import PersonalPlaylists
 from kwamz_core.radio import GeneratorDeps, RadioGenerator, RadioResult
 from kwamz_core.song_index import SongIndex
-from kwamz_core.songs import Song, SongId, get_songs
+from kwamz_core.songs import AppleSong, Song, SongId, get_songs
 from kwamz_core.testing.generator_contract import GeneratorCase, GeneratorContract
 from kwamz_core.testing.song_index import write_index
 
@@ -78,25 +97,42 @@ class World:
         self.vectors.append(vector)
         return row
 
-    def cluster(self, name: str, centre: list[float], count: int, artists: int = 5, **extra: Any):
+    def cluster(
+        self,
+        name: str,
+        centre: list[float],
+        count: int,
+        artists: int = 5,
+        noise: float = 0.05,
+        **extra: Any,
+    ) -> list[int]:
         return [
             self.item(
-                f"{name} {i}", f"{name} Artist {i % artists}", near(centre, self.rng), **extra
+                f"{name} {i}",
+                f"{name} Artist {i % artists}",
+                near(centre, self.rng, noise),
+                **extra,
             )
             for i in range(count)
         ]
 
     def generator(
-        self, pool: ConnectionPool, fill: RadioGenerator | None = None, **settings: Any
+        self,
+        pool: ConnectionPool,
+        fill: RadioGenerator | None = None,
+        search: AppleSearch | None = None,
+        **settings: Any,
     ) -> Item2VecGenerator:
         folder = write_index(
             self.tmp_path / "index", self.items, self.vectors, version=f"item2vec-{self.tag}"
         )
+        index = SongIndex.load(folder, unmatched=search is not None)
+        config = Item2VecSettings(**settings)
+        self.neighbours = LocalNeighbours(
+            index, search=search, search_neighbours=config.apple_search_neighbours
+        )
         return Item2VecGenerator(
-            GeneratorDeps(pool=pool, catalog=None),
-            Item2VecSettings(**settings),
-            fill=fill,
-            neighbours=LocalNeighbours(SongIndex.load(folder)),
+            GeneratorDeps(pool=pool, catalog=None), config, fill=fill, neighbours=self.neighbours
         )
 
     def app_song(self, title: str, artist: str, **columns: Any) -> Song:
@@ -181,6 +217,76 @@ def test_a_seed_is_found_by_isrc_when_its_apple_id_differs(
 
     assert result.seed_strategy == "direct"
     assert all(s.title.startswith("Near ") for s in stored(db, result.tracks))
+
+
+def test_a_seed_missed_by_id_is_found_by_name_and_its_most_listened_copy_wins(
+    world: World, pool: ConnectionPool, db: psycopg.Connection
+) -> None:
+    a, b = direction(world.rng), direction(world.rng)
+    world.cluster("Near", a, 25)
+    world.cluster("Far", b, 25)
+    # two copies in the model (no ISRC, so not playable), the album one far more listened
+    world.item("Composure 2", "Odeal", near(b, world.rng), apple_id=None, listens=5)
+    world.item("Composure 2 (feat. X)", "Odeal", near(a, world.rng), apple_id=None, listens=90)
+    seed = world.app_song("Composure 2", "Odeal", apple_id=f"other-{world.tag}")
+
+    result = world.generator(pool).generate(uuid.uuid4(), seed)
+
+    assert result.seed_strategy == "direct"
+    assert all(s.title.startswith("Near ") for s in stored(db, result.tracks))
+    # a name match may be another recording: the seed row is not linked to it
+    assert get_songs(db, [seed.id])[seed.id].mbid is None
+
+
+def test_by_name_the_same_artists_beat_a_famous_credit_only_containing_them(
+    world: World, pool: ConnectionPool, db: psycopg.Connection
+) -> None:
+    a, b = direction(world.rng), direction(world.rng)
+    world.cluster("Near", a, 25)
+    world.cluster("Far", b, 25)
+    world.item("Stay", "Justin Bieber", near(b, world.rng), apple_id=None, listens=10_000)
+    world.item("Stay", "The Kid LAROI & Justin Bieber", near(a, world.rng), apple_id=None,
+               listens=50)  # fmt: skip
+    seed = world.app_song("Stay", "The Kid LAROI & Justin Bieber", apple_id=f"s-{world.tag}")
+
+    result = world.generator(pool).generate(uuid.uuid4(), seed)
+
+    assert result.seed_strategy == "direct"
+    assert all(s.title.startswith("Near ") for s in stored(db, result.tracks))
+
+
+def test_by_name_a_copy_of_a_far_off_length_is_dropped(
+    world: World, pool: ConnectionPool, db: psycopg.Connection
+) -> None:
+    a, b = direction(world.rng), direction(world.rng)
+    world.cluster("Near", a, 25)
+    world.cluster("Far", b, 25)
+    world.item("Composure 2", "Odeal", near(b, world.rng), apple_id=None, listens=1000,
+               duration_ms=400_000)  # an extended mix  # fmt: skip
+    world.item("Composure 2", "Odeal", near(a, world.rng), apple_id=None, listens=5,
+               duration_ms=209_000)  # fmt: skip
+    seed = world.app_song("Composure 2", "Odeal", apple_id=f"c-{world.tag}", duration_ms=200_000)
+
+    result = world.generator(pool).generate(uuid.uuid4(), seed)
+
+    assert result.seed_strategy == "direct"
+    assert all(s.title.startswith("Near ") for s in stored(db, result.tracks))
+
+
+def test_a_by_name_miss_falls_through_to_the_artist(
+    world: World, pool: ConnectionPool, db: psycopg.Connection
+) -> None:
+    a, b = direction(world.rng), direction(world.rng)
+    world.cluster("Own", a, 5, artists=1)  # "Own Artist 0 <tag>"
+    world.cluster("Near", a, 25)
+    world.cluster("Far", b, 25)
+    world.item("Composure 2", "Someone Else", near(b, world.rng), apple_id=None)
+    seed = world.app_song("Composure 2", "Own Artist 0", apple_id=f"m-{world.tag}")
+
+    result = world.generator(pool).generate(uuid.uuid4(), seed)
+
+    assert result.seed_strategy == "fallback_artist"
+    assert not any(s.title.startswith("Far ") for s in stored(db, result.tracks))
 
 
 def test_banned_and_unplayable_songs_never_come_back(
@@ -387,24 +493,249 @@ def test_a_normal_fallback_radio_uses_the_same_vector_as_before(
     np.testing.assert_array_equal(vector, expected)
 
 
-def test_the_stand_in_method_builds_with_the_stand_in_finders(
+def test_every_check_method_builds_with_its_finders_apple_search_and_playlists(
     world: World, pool: ConnectionPool, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     world.cluster("Near", direction(world.rng), 3)
     folder = write_index(tmp_path / "index", world.items, world.vectors)
+    personal = PersonalPlaylists.from_playlists([["1", "2"]]).save(tmp_path / "p").parent
     monkeypatch.setenv("ITEM2VEC_INDEX_DIR", str(folder))
-    deps = GeneratorDeps(pool=pool, catalog=None)
-
-    forced, plain = stand_in.METHOD.build(deps), baseline.METHOD.build(deps)
-
     assert has_local_index()
-    assert isinstance(forced, Item2VecGenerator) and isinstance(plain, Item2VecGenerator)
-    assert isinstance(forced._neighbours, LocalNeighbours)
-    assert forced._neighbours.finders == STAND_IN_FINDERS
-    assert isinstance(plain._neighbours, LocalNeighbours)
-    assert plain._neighbours.finders == DEFAULT_FINDERS
+    monkeypatch.setenv("ITEM2VEC_PERSONAL_DIR", str(personal))
+    monkeypatch.setenv("ITEM2VEC_PERSONAL_OWNER", str(uuid.uuid4()))
+    assert has_personal()
+    deps = GeneratorDeps(pool=pool, catalog=FakeApple({}))  # type: ignore[arg-type]
+
+    built = {
+        name: m.build(deps)
+        for name, m in (
+            ("baseline", baseline.METHOD),
+            ("stand_in", stand_in.METHOD),
+            ("stand_in_personal", stand_in_personal.METHOD),
+        )
+    }
+
+    finders = {}
+    searches = set()
+    for name, gen in built.items():
+        assert isinstance(gen, Item2VecGenerator)
+        assert isinstance(gen.neighbours, LocalNeighbours)
+        assert gen.neighbours.personal is not None
+        assert gen.neighbours.search is not None
+        finders[name] = gen.neighbours.finders
+        searches.add(id(gen.neighbours.search))
+    assert len(searches) == 1  # one shared Apple search, so all radios see the same answers
+    assert finders["baseline"] == DEFAULT_FINDERS
+    assert finders["stand_in"] == stand_in.FINDERS
+    assert personal_finder.playlist_stand_in not in stand_in.FINDERS
+    assert finders["stand_in_personal"] == (personal_finder.playlist_stand_in, *stand_in.FINDERS)
+    close_searches()
+
+
+def test_a_forced_stand_in_skips_a_seed_found_by_name(
+    world: World, db: psycopg.Connection, tmp_path: Path
+) -> None:
+    a, c = direction(world.rng), direction(world.rng)
+    own = world.cluster("Own", a, 5, artists=1)  # "Own Artist 0 <tag>"
+    named = world.item("Seed", "Own Artist 0", c)
+    # In the app under an Apple ID the index doesn't have: found only by title + artist.
+    seed = world.app_song("Seed", "Own Artist 0", apple_id=f"other-{world.tag}")
+    neighbours = LocalNeighbours(
+        SongIndex.load(write_index(tmp_path / "index", world.items, world.vectors))
+    )
+    index = neighbours.index
+
+    found = neighbours.query_vector(db, seed, FALLBACKS)
+    ctx = SeedContext(db, seed, index, FALLBACKS)
+    measured = measure_stand_in(ctx, STAND_IN_FINDERS)
+
+    assert found is not None and found[0] == "direct"
+    assert is_seed_itself(by_name.in_index)
+    assert by_name.in_index not in STAND_IN_FINDERS
+    assert ctx.own_row() == named
+    assert measured.strategy == "fallback_artist"
+    assert measured.closeness == pytest.approx(cosine(c, index.mean_vector(np.asarray(own))))
 
 
 def test_other_seed_finders_need_the_local_index() -> None:
     with pytest.raises(ValueError, match="ITEM2VEC_INDEX_DIR"):
-        neighbours_from(Item2VecSettings(index_dir=None), STAND_IN_FINDERS)
+        neighbours_from(Item2VecSettings(index_dir=None), finders=STAND_IN_FINDERS)
+
+
+class FakeApple:
+    """Apple search from a dict of term -> songs; never the network. While `gate` is
+    clear, every search blocks on it (a slow Apple)."""
+
+    storefront = "ca"
+
+    def __init__(self, results: dict[str, list[AppleSong]]) -> None:
+        self.results = results
+        self.asked: list[str] = []
+        self.gate = threading.Event()
+        self.gate.set()
+
+    def search_songs(self, term: str, limit: int = 25, offset: int = 0) -> list[AppleSong]:
+        self.asked.append(term)
+        self.gate.wait(5)
+        return self.results.get(term, [])
+
+
+def term(world: World, row: int) -> str:
+    return f"{world.items[row]['artist']} {world.items[row]['title']}"
+
+
+def on_apple(world: World, row: int, apple_id: str, duration_ms: int = 201_000) -> AppleSong:
+    """How Apple spells the index song at `row` (artist in capitals)."""
+    item = world.items[row]
+    return AppleSong(
+        apple_id=apple_id,
+        title=item["title"],
+        artist=item["artist"].upper(),
+        duration_ms=duration_ms,
+        isrc=f"QZ{row:010d}",
+        genres=["Afrobeats"],
+    )
+
+
+@pytest.fixture
+def searching(tmp_path: Path) -> Iterator[Callable[[FakeApple], AppleSearch]]:
+    made: list[AppleSearch] = []
+
+    def make(fake: FakeApple) -> AppleSearch:
+        made.append(AppleSearch(fake, SearchCache(tmp_path / f"apple-search-{len(made)}.sqlite")))
+        return made[-1]
+
+    yield make
+    for s in made:
+        s.close()
+
+
+def test_neighbours_without_an_apple_id_become_playable_through_apple_search(
+    world: World,
+    pool: ConnectionPool,
+    db: psycopg.Connection,
+    searching: Callable[[FakeApple], AppleSearch],
+) -> None:
+    a = direction(world.rng)
+    world.cluster("Near", a, 30, noise=0.3)
+    # Closest to the seed, but MusicBrainz has no ISRC for them: no Apple ID in the index.
+    hidden = world.cluster("Hidden", a, 8, apple_id=None, duration_ms=200_000)
+    seed_row = world.item("Seed", "Seed Artist", a)
+    seed = world.app_song("Seed", "Seed Artist", apple_id=world.items[seed_row]["apple_id"])
+    banned = world.app_song("Banned", "Someone", apple_id=f"found-{world.tag}-0")
+    results = {
+        term(world, r): [on_apple(world, r, f"found-{world.tag}-{i}")]
+        for i, r in enumerate(hidden[:6])
+    }
+    too_long = on_apple(world, hidden[5], "too-long", duration_ms=260_000)
+    results[term(world, hidden[5])] = [too_long]  # not a match
+    # hidden[0] turns out to be the banned song; Apple doesn't know hidden[6:].
+    fake = FakeApple(results)
+    gen = world.generator(pool, search=searching(fake))
+
+    result = gen.generate(uuid.uuid4(), seed, exclude=frozenset({banned.id}))
+
+    songs = stored(db, result.tracks)
+    found = {s.apple_id: s for s in songs if s.title.startswith("Hidden ")}
+    assert set(found) == {f"found-{world.tag}-{i}" for i in range(1, 5)}
+    assert set(fake.asked) == {term(world, r) for r in hidden}
+    for i, row in enumerate(hidden[1:5], start=1):
+        s = found[f"found-{world.tag}-{i}"]
+        assert str(s.mbid) == world.items[row]["mbid"]
+        # the songs row has Apple's data
+        assert s.artist == world.items[row]["artist"].upper()
+        assert (s.isrc, s.duration_ms, s.genres) == (f"QZ{row:010d}", 201_000, ["Afrobeats"])
+    assert banned.apple_id not in {s.apple_id for s in songs}
+    assert len(songs) == 20
+
+    # Candidates keep the index's spelling (artist spacing, likes and bans go by it).
+    neighbours = world.neighbours
+    extra = neighbours.searched(db, np.asarray(a, np.float32), frozenset(), [], 20, 1.0)
+    assert {c.artist for c in extra} <= {world.items[r]["artist"] for r in hidden}
+
+
+def test_no_lookups_when_the_radio_has_enough_close_playable_songs(
+    world: World,
+    pool: ConnectionPool,
+    db: psycopg.Connection,
+    searching: Callable[[FakeApple], AppleSearch],
+) -> None:
+    a = direction(world.rng)
+    world.cluster("Near", a, 60, noise=0.05)
+    world.cluster("Hidden", a, 8, apple_id=None, noise=0.6)  # further than the 40th
+    seed_row = world.item("Seed", "Seed Artist", a)
+    seed = world.app_song("Seed", "Seed Artist", apple_id=world.items[seed_row]["apple_id"])
+    fake = FakeApple({})
+
+    world.generator(pool, search=searching(fake)).generate(uuid.uuid4(), seed)
+
+    assert fake.asked == []
+
+
+def test_one_wait_per_radio_even_when_it_looks_further_down(
+    world: World,
+    pool: ConnectionPool,
+    db: psycopg.Connection,
+    searching: Callable[[FakeApple], AppleSearch],
+) -> None:
+    a = direction(world.rng)
+    world.cluster("Near", a, 30, noise=0.3)
+    hidden = world.cluster("Hidden", a, 8, apple_id=None)
+    seed_row = world.item("Seed", "Seed Artist", a)
+    seed = world.app_song("Seed", "Seed Artist", apple_id=world.items[seed_row]["apple_id"])
+    fake = FakeApple({})
+    fake.gate.clear()  # Apple never answers in time
+    gen = world.generator(
+        pool,
+        fill=NoFill(),
+        search=searching(fake),
+        candidates=5,
+        widen_to=50,
+        apple_search_budget_s=0.6,
+    )
+
+    start = time.monotonic()
+    tracks = gen.generate(uuid.uuid4(), seed).tracks
+    elapsed = time.monotonic() - start
+    fake.gate.set()
+
+    assert len(tracks) == 20  # widened to the playable songs
+    assert 0.5 <= elapsed < 1.1  # one budget, not one per pass
+    assert sorted(fake.asked) == sorted(term(world, r) for r in hidden)  # each asked once
+
+
+def test_a_found_song_whose_mbid_row_cant_take_the_apple_id_plays_as_the_row_that_has_it(
+    world: World,
+    pool: ConnectionPool,
+    db: psycopg.Connection,
+    searching: Callable[[FakeApple], AppleSearch],
+) -> None:
+    a = direction(world.rng)
+    world.cluster("Near", a, 30, noise=0.3)
+    row = world.item("Hidden", "Hidden Artist", near(a, world.rng, 0.01), apple_id=None)
+    mbid_only = world.app_song("Hidden", "Hidden Artist", mbid=world.items[row]["mbid"])
+    owner = world.app_song("Hidden", "Hidden Artist", apple_id=f"owned-{world.tag}")
+    seed_row = world.item("Seed", "Seed Artist", a)
+    seed = world.app_song("Seed", "Seed Artist", apple_id=world.items[seed_row]["apple_id"])
+    fake = FakeApple({term(world, row): [on_apple(world, row, f"owned-{world.tag}")]})
+
+    tracks = world.generator(pool, search=searching(fake)).generate(uuid.uuid4(), seed).tracks
+
+    assert owner.id in tracks
+    assert mbid_only.id not in tracks
+
+
+def test_apple_search_is_on_when_apple_music_is_set_up(world: World, pool: ConnectionPool) -> None:
+    world.cluster("Near", direction(world.rng), 3)
+    world.generator(pool)  # writes the folder
+    index_dir = world.tmp_path / "index"
+
+    on = neighbours_from(Item2VecSettings(index_dir=index_dir), FakeApple({}))
+    assert isinstance(on, LocalNeighbours) and on.search is not None
+    assert on.search_neighbours == Item2VecSettings().apple_search_neighbours
+    off = neighbours_from(
+        Item2VecSettings(index_dir=index_dir, apple_search_neighbours=0), FakeApple({})
+    )
+    assert isinstance(off, LocalNeighbours) and off.search is None
+    assert (world.tmp_path / "apple-search-ca.sqlite").exists()
+    close_searches()

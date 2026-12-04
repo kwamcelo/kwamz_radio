@@ -35,7 +35,7 @@ Monorepo: `app/` (Expo), `api/` (FastAPI), `ml/` (training + eval), `pipeline/` 
 ## Radios
 
 - Seed: **exactly one song**, chosen via Apple Music catalog search (developer token; works for all users) or "Start radio from this" on any track.
-- Generated once as a **frozen list of 20 songs**, saved, replayable, tagged with `model_version` and `seed_strategy` (`direct` / `fallback_artist` / `fallback_similar_artist` / `fallback_genre`).
+- Generated once as a **frozen list of 20 songs**, saved, replayable, tagged with `model_version` and `seed_strategy` (`direct` / `fallback_artist` / `fallback_similar_artist` / `fallback_genre` / `fallback_personal`).
 - "Keep going" generates a **new continuation of 20** with the latest model; existing tracks never change.
 - Banned songs are skipped at playback time (the list itself is not modified).
 

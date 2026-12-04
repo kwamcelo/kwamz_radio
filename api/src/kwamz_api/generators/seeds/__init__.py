@@ -18,8 +18,9 @@ import numpy as np
 import psycopg
 
 from kwamz_api.generators.lookups import artist_mbid_by_name
+from kwamz_core.personal import PersonalPlaylists
 from kwamz_core.radio import SeedStrategy
-from kwamz_core.song_index import Rows, SongIndex, Vector
+from kwamz_core.song_index import IndexItem, Rows, SongIndex, Vector
 from kwamz_core.songs import Song
 
 
@@ -27,6 +28,16 @@ from kwamz_core.songs import Song
 class Fallbacks:
     artists: int  # fallback query vectors are averaged over at most this many artists
     songs: int  # ... or songs (database Apple-genre fallback)
+
+
+@dataclass(frozen=True)
+class Personal:
+    """The owner's playlists (`kwamz_core.personal`), used only for the owner's radios."""
+
+    owner: UUID  # the owner's app user id
+    playlists: PersonalPlaylists
+    group: int  # the stand-in averages at most this many songs
+    min_artist_similarity: float  # else it is too far from the seed artist's songs
 
 
 @dataclass(frozen=True)
@@ -41,8 +52,13 @@ class SeedContext:
     seed: Song
     index: SongIndex
     fallbacks: Fallbacks
+    user_id: UUID | None = None  # whose radio it is
+    personal: Personal | None = None
     _artist_mbid: UUID | None = field(default=None, init=False)
     _artist_looked_up: bool = field(default=False, init=False)
+    _named_rows: Rows | None = field(default=None, init=False)
+    _own_row: int | None = field(default=None, init=False)
+    _own_row_looked_up: bool = field(default=False, init=False)
     _own_rows: Rows | None = field(default=None, init=False)
 
     def artist_mbid(self) -> UUID | None:
@@ -54,16 +70,38 @@ class SeedContext:
             self._artist_mbid = artist_mbid_by_name(self.conn, self.seed.artist)
         return self._artist_mbid
 
+    def named_rows(self) -> Rows:
+        """Rows with the seed's title and artist (`SongIndex.rows_named`), looked up once."""
+        if self._named_rows is None:
+            self._named_rows = self.index.rows_named(self.seed.title, self.seed.artist)
+        return self._named_rows
+
+    def named_copies(self) -> list[IndexItem]:
+        """The songs with the seed's title and artist and about its length."""
+        from kwamz_api.generators.seeds.by_name import copies
+
+        return copies(self.seed, self.index.items(self.named_rows()))
+
     def own_row(self) -> int | None:
-        """The model song the seed is (by MBID, Apple ID or ISRC), if the model knows it."""
-        seed = self.seed
-        mbid = str(seed.mbid) if seed.mbid else None
-        return self.index.row_for(mbid=mbid, apple_id=seed.apple_id, isrc=seed.isrc)
+        """The model song the seed is (by MBID, Apple ID or ISRC, else by title and
+        artist, as `known` and `by_name` find it), if the model knows it."""
+        if not self._own_row_looked_up:
+            from kwamz_api.generators.seeds.by_name import best_copy
+
+            self._own_row_looked_up = True
+            seed = self.seed
+            mbid = str(seed.mbid) if seed.mbid else None
+            row = self.index.row_for(mbid=mbid, apple_id=seed.apple_id, isrc=seed.isrc)
+            if row is None and (best := best_copy(seed, self.named_copies())) is not None:
+                row = best.row
+            self._own_row = row
+        return self._own_row
 
     def own_rows(self) -> Rows:
         """Every row that is the seed: its own row plus any sharing its (or the seed's)
-        MBID, Apple ID or ISRC (merged recordings, other releases). Empty when the model
-        doesn't know the seed."""
+        MBID, Apple ID or ISRC (merged recordings, other releases) and its copies by
+        title and artist. Empty when the model doesn't know the seed, so a radio for an
+        unknown seed averages exactly what it did before."""
         if self._own_rows is None:
             rows = np.empty(0, dtype=np.int64)
             if (own := self.own_row()) is not None:
@@ -74,9 +112,13 @@ class SeedContext:
                     mbids=_present(str(seed.mbid) if seed.mbid else None, item.key, item.mbid),
                     isrcs=_present(seed.isrc, item.isrc),
                 )
-                rows = np.union1d([own], matching).astype(np.int64)
+                named = [i.row for i in self.named_copies()]
+                rows = np.union1d(np.union1d([own], matching), named).astype(np.int64)
             self._own_rows = rows
         return self._own_rows
+
+    def is_own(self, row: int) -> bool:
+        return bool(np.isin(row, self.own_rows()))
 
     def mean(self, rows: Rows) -> Vector | None:
         """The mean of these songs, never the seed's own: a stand-in for a seed the model
@@ -111,10 +153,12 @@ def find_seed(ctx: SeedContext, finders: Sequence[SeedFinder]) -> FoundSeed | No
 
 
 def _default_finders() -> tuple[SeedFinder, ...]:
-    from kwamz_api.generators.seeds import artist, genre, known
+    from kwamz_api.generators.seeds import artist, by_name, genre, known, personal
 
     return (
         known.in_index,
+        by_name.in_index,
+        personal.playlist_stand_in,
         artist.same_artist,
         artist.similar_artists,
         artist.artists_sharing_tags,

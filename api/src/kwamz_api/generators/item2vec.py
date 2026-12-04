@@ -2,7 +2,10 @@
 
 1. Query vector. The seed's own ("direct"): from `songs.embedding`, or with the local
    index (ITEM2VEC_INDEX_DIR) the model song with the seed's MBID, Apple ID or ISRC (an
-   Apple-only seed is linked to that MBID on the way). Without one, in order:
+   Apple-only seed is linked to that MBID on the way), else the most-listened one with
+   its title and artist. Without one, in order:
+   - "fallback_personal" (the owner's radios, local index only): the weighted mean of
+     the songs sharing the most of the owner's playlists with the seed;
    - "fallback_artist": the mean of the seed artist's songs;
    - "fallback_similar_artist": the mean over the seed artist's most similar artists
      (`similar_artists`) of each artist's mean song;
@@ -11,7 +14,9 @@
    None of these ranks by popularity (see `neighbours`).
 2. Candidates: the ~500 nearest playable songs to that vector (~2,000 if those can't fill
    the radio), never the seed, banned or otherwise excluded songs. With the local index
-   they come from every song the model knows, and only the picks get a `songs` row.
+   they come from every song the model knows, and only the picks get a `songs` row; the
+   nearest songs it has no Apple ID for are searched on Apple Music by artist + title
+   (`apple_search`, at most ITEM2VEC_APPLE_SEARCH_BUDGET_S per radio).
 3. Re-ranking: seed similarity + the user's like/ban affinity for the artist + a small
    discovery bonus for less-played songs that still fit, then picked greedily so no
    artist appears twice within `artist_spacing` slots.
@@ -24,6 +29,7 @@ Weights and sizes come from ITEM2VEC_* settings (see Item2VecSettings).
 
 import logging
 import math
+import threading
 from collections.abc import Sequence
 from functools import cache
 from pathlib import Path
@@ -31,8 +37,16 @@ from uuid import UUID
 
 import psycopg
 from psycopg_pool import ConnectionPool
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from kwamz_api.generators.apple_search import (
+    AppleSearch,
+    SearchCache,
+    SongSearch,
+    cache_path,
+    wait_for,
+)
 from kwamz_api.generators.dummy import DummyGenerator, title_key
 from kwamz_api.generators.neighbours import (
     NO_MODEL,
@@ -42,8 +56,17 @@ from kwamz_api.generators.neighbours import (
     Neighbours,
     PgNeighbours,
 )
-from kwamz_api.generators.seeds import SeedFinder
-from kwamz_core.radio import RADIO_LENGTH, GeneratorDeps, RadioGenerator, RadioResult, SeedStrategy
+from kwamz_api.generators.seeds import DEFAULT_FINDERS, Personal, SeedFinder
+from kwamz_api.generators.seeds.personal import MIN_GROUP
+from kwamz_core.personal import PersonalPlaylists
+from kwamz_core.radio import (
+    RADIO_LENGTH,
+    Catalog,
+    GeneratorDeps,
+    RadioGenerator,
+    RadioResult,
+    SeedStrategy,
+)
 from kwamz_core.song_index import SongIndex
 from kwamz_core.songs import Song, SongId, get_songs
 
@@ -81,6 +104,21 @@ class Item2VecSettings(BaseSettings):
     # Fallback query vectors are averaged over at most this many artists / songs.
     fallback_artists: int = 10
     fallback_songs: int = 50
+    # With the local index and Apple Music set up: how many of the nearest songs without
+    # an Apple ID to look up on Apple by artist + title per radio (0 turns it off), and
+    # how long a radio waits for those answers (late ones are cached for the next radio).
+    apple_search_neighbours: int = 40
+    apple_search_budget_s: float = 3.0
+
+    # The owner's playlists (`python -m kwamz_pipeline.personal playlists`), e.g.
+    # data/personal, and the owner's app user id: only the owner's radios use them, for
+    # seeds outside the model ("fallback_personal"). Needs index_dir. Unset: not used.
+    personal_dir: Path | None = None
+    personal_owner: UUID | None = None
+    # The stand-in averages the songs sharing the most playlists with the seed, at most
+    # this many, and is dropped if its cosine to the seed artist's songs is below this.
+    personal_group: int = Field(default=25, ge=MIN_GROUP)
+    personal_min_artist_similarity: float = 0.5
 
 
 def artist_key(artist: str) -> str:
@@ -143,27 +181,81 @@ def space_out(seed: Song, ranked: Sequence[Candidate], spacing: int, n: int) -> 
 
 
 @cache
-def _load_index(folder: Path) -> SongIndex:
-    """Once per process: the index takes a few seconds and ~1.5 GB to load."""
-    index = SongIndex.load(folder)
+def _load_index(folder: Path, unmatched: bool = False) -> SongIndex:
+    """Once per process: the index takes a few seconds and ~1.5 GB to load (plus ~1.1 GB
+    with the unmatched songs' vectors, for Apple search)."""
+    index = SongIndex.load(folder, unmatched=unmatched)
     log.info("song index %s: %d songs, %d playable", index.version, len(index), index.playable)
     return index
 
 
-def local_index(settings: Item2VecSettings) -> SongIndex | None:
-    return _load_index(settings.index_dir.resolve()) if settings.index_dir is not None else None
+@cache
+def _load_personal(folder: Path) -> PersonalPlaylists:
+    playlists = PersonalPlaylists.load(folder)
+    log.info("personal: %d playlists, %d songs", len(playlists.sizes), len(playlists.songs))
+    return playlists
+
+
+def personal_from(settings: Item2VecSettings) -> Personal | None:
+    if settings.personal_dir is None:
+        return None
+    if settings.personal_owner is None:
+        log.warning("ITEM2VEC_PERSONAL_DIR is set without ITEM2VEC_PERSONAL_OWNER: not used")
+        return None
+    return Personal(
+        owner=settings.personal_owner,
+        playlists=_load_personal(settings.personal_dir.resolve()),
+        group=settings.personal_group,
+        min_artist_similarity=settings.personal_min_artist_similarity,
+    )
+
+
+_searches: dict[tuple[Path, int], AppleSearch] = {}
+_searches_lock = threading.Lock()
+
+
+def _apple_search(path: Path, catalog: SongSearch) -> AppleSearch:
+    """Once per process (and catalog): its thread pool and cache are shared by radios."""
+    with _searches_lock:
+        key = (path, id(catalog))
+        if key not in _searches:
+            _searches[key] = AppleSearch(catalog, SearchCache(path))
+        return _searches[key]
+
+
+def close_searches() -> None:
+    """On API shutdown: drop queued Apple lookups."""
+    with _searches_lock:
+        for search in _searches.values():
+            search.close()
+        _searches.clear()
 
 
 def neighbours_from(
-    settings: Item2VecSettings, finders: Sequence[SeedFinder] | None = None
+    settings: Item2VecSettings,
+    catalog: Catalog | SongSearch | None = None,
+    finders: Sequence[SeedFinder] | None = None,
 ) -> Neighbours:
-    """The local index when there is one, else the database. Other seed finders than the
-    default ones need the local index."""
-    if (index := local_index(settings)) is not None:
-        return LocalNeighbours(index, finders) if finders is not None else LocalNeighbours(index)
-    if finders is not None:
-        raise ValueError("these seed finders need the local song index (ITEM2VEC_INDEX_DIR)")
-    return PgNeighbours()
+    """The local index when there is one, else the database. Seed finders other than
+    the default ones (`finders`) need the local index."""
+    if settings.index_dir is None:
+        if finders is not None:
+            raise ValueError("these seed finders need the local song index (ITEM2VEC_INDEX_DIR)")
+        if settings.personal_dir is not None:
+            log.warning("ITEM2VEC_PERSONAL_DIR needs ITEM2VEC_INDEX_DIR: not used")
+        return PgNeighbours()
+    folder = settings.index_dir.resolve()
+    search = None
+    if isinstance(catalog, SongSearch) and settings.apple_search_neighbours > 0:
+        path = cache_path(folder, catalog.storefront)
+        search = _apple_search(path, catalog)
+    return LocalNeighbours(
+        _load_index(folder, unmatched=search is not None),
+        finders=DEFAULT_FINDERS if finders is None else finders,
+        search=search,
+        search_neighbours=settings.apple_search_neighbours,
+        personal=personal_from(settings),
+    )
 
 
 class Item2VecGenerator:
@@ -178,11 +270,19 @@ class Item2VecGenerator:
         self._settings = settings or Item2VecSettings()
         # Charts are what everyone plays: never the way to fill a discovery radio.
         self._fill = fill or DummyGenerator(deps, charts=False)
-        self._neighbours = neighbours or neighbours_from(self._settings)
+        self._neighbours = neighbours or neighbours_from(self._settings, deps.catalog)
         # The item2vec model plus the re-ranker, e.g. 'item2vec-2026-11-25+hw2'. Read on
         # every generate (a publish switches the active model while the API runs), so it
         # names the model behind the latest radio.
         self.version = f"{NO_MODEL}+{RERANKER_VERSION}"
+
+    @property
+    def neighbours(self) -> Neighbours:
+        return self._neighbours
+
+    @property
+    def fallbacks(self) -> Fallbacks:
+        return Fallbacks(self._settings.fallback_artists, self._settings.fallback_songs)
 
     def generate(
         self,
@@ -199,18 +299,21 @@ class Item2VecGenerator:
             version = f"{self._neighbours.model_version(conn)}+{RERANKER_VERSION}"
             self.version = version
             found = self._neighbours.query_vector(
-                conn, seed, Fallbacks(s.fallback_artists, s.fallback_songs)
+                conn, seed, Fallbacks(s.fallback_artists, s.fallback_songs), user_id
             )
             if found is not None:
                 strategy, vector = found
                 affinity = self._affinity(conn, user_id)
                 candidates = self._neighbours.nearest(conn, vector, exclude, s.candidates)
-                ranked = rerank(seed, candidates, affinity, s, n)
+                # Once per radio: the widened pass below reuses what Apple search found.
+                budget = wait_for(s.apple_search_budget_s)
+                found = self._neighbours.searched(conn, vector, exclude, candidates, n, budget)
+                ranked = rerank(seed, [*candidates, *found], affinity, s, n)
                 if len(ranked) < n and s.widen_to > s.candidates:
                     # Too few close songs left (bans, a strict method): look further down.
                     candidates = self._neighbours.nearest(conn, vector, exclude, s.widen_to)
-                    ranked = rerank(seed, candidates, affinity, s, n)
-                by_id = {c.id: c for c in candidates}
+                    ranked = rerank(seed, [*candidates, *found], affinity, s, n)
+                by_id = {c.id: c for c in [*candidates, *found]}
                 picked = self._neighbours.store(conn, [by_id[i] for i in ranked])
                 picked = _unique(picked, exclude)
         tracks = [c.id for c in picked]

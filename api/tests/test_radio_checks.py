@@ -1,24 +1,35 @@
 """Dev radio checks: blind radios per method, one vote per song, results in a local file."""
 
 import json
-from collections.abc import Callable, Sequence
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from uuid import UUID
 
 import pytest
 from fastapi.testclient import TestClient
 
-from kwamz_api.generators.methods import METHODS, RadioMethod, forced_stand_in
+from kwamz_api.generators.methods import (
+    METHODS,
+    RadioMethod,
+    forced_stand_in,
+    has_local_index,
+    has_personal,
+    measure_generator,
+    stand_in,
+    stand_in_personal,
+)
 from kwamz_api.generators.seeds import (
     DEFAULT_FINDERS,
     STAND_IN_FINDERS,
-    SeedFinder,
     StandIn,
+    by_name,
     is_seed_itself,
     known,
+    personal,
 )
 from kwamz_api.radio_checks import RadioChecks
-from kwamz_core.radio import GeneratorDeps
+from kwamz_core.radio import GeneratorDeps, RadioGenerator
 from kwamz_core.songs import Song, SongId
 
 from .conftest import FakeGenerator, User
@@ -166,13 +177,13 @@ def forced_client(
     folder: Path,
     songs: list[SongId],
     stand_in: StandIn = MEASURED,
-    index_available: bool = True,
-) -> tuple[TestClient, list[tuple[SongId, tuple[SeedFinder, ...]]]]:
+    available: bool = True,
+) -> tuple[TestClient, list[tuple[SongId, UUID, RadioGenerator]]]:
     """A "plain" method and a forced stand-in "forced" one; returns what was measured."""
-    asked: list[tuple[SongId, tuple[SeedFinder, ...]]] = []
+    asked: list[tuple[SongId, UUID, RadioGenerator]] = []
 
-    def measure(_conn: object, song: Song, finders: Sequence[SeedFinder]) -> StandIn:
-        asked.append((song.id, tuple(finders)))
+    def measure(_conn: object, song: Song, user_id: UUID, gen: RadioGenerator) -> StandIn:
+        asked.append((song.id, user_id, gen))
         return stand_in
 
     service = RadioChecks(
@@ -181,12 +192,14 @@ def forced_client(
         {
             "plain": method("plain", songs[0:3]),
             "forced": forced_stand_in(
-                "forced", "test stand-in", lambda _deps, _finders: FakeGenerator(pool=songs[3:6])
+                "forced",
+                "test stand-in",
+                lambda _deps, _finders: FakeGenerator(pool=songs[3:6], version="forced"),
+                available=lambda: available,
             ),
         },
         shuffle=lambda _names: None,
         measure=measure,
-        index_available=lambda: index_available,
     )
     return make_client(radio_checks_service=service), asked
 
@@ -202,7 +215,8 @@ def test_a_forced_stand_in_saves_its_closeness_to_the_seed_but_never_shows_it(
     assert ids(check["radios"][1]) == [str(s) for s in songs[3:6]]
     assert "closeness" not in json.dumps(check)
     assert "seed_strategy" not in json.dumps(check)
-    assert asked == [(seed, STAND_IN_FINDERS)]
+    # measured with the generator that made the radio, for this user
+    assert [(s, u, g.version) for s, u, g in asked] == [(seed, user.id, "forced")]
     plain, forced = json.loads((folder / f"{check['id']}.json").read_text())["radios"]
     assert "stand_in_closeness" not in plain
     assert forced["stand_in_closeness"] == 0.8123
@@ -223,11 +237,11 @@ def test_a_forced_radio_without_any_stand_in_saves_no_seed_strategy(
     assert forced["stand_in_closeness"] is None
 
 
-def test_without_the_local_index_a_check_leaves_forced_stand_ins_out(
+def test_a_check_leaves_out_methods_it_cannot_build_here(
     make_client: Callable[..., TestClient], user: User, catalog: list[SongId], folder: Path
 ) -> None:
     seed, *songs = catalog
-    client, asked = forced_client(make_client, folder, songs, index_available=False)
+    client, asked = forced_client(make_client, folder, songs, available=False)
 
     check = create(client, user, seed)
 
@@ -237,12 +251,22 @@ def test_without_the_local_index_a_check_leaves_forced_stand_ins_out(
     assert asked == []
 
 
-def test_the_stand_in_method_sits_next_to_baseline_and_never_finds_the_seed_itself() -> None:
-    assert list(METHODS) == ["baseline", "stand_in"]
-    assert METHODS["baseline"].stand_in is None
-    assert METHODS["stand_in"].stand_in == STAND_IN_FINDERS
-    assert is_seed_itself(known.in_index)
-    assert known.in_index in DEFAULT_FINDERS
-    assert STAND_IN_FINDERS
-    assert not [f for f in STAND_IN_FINDERS if is_seed_itself(f)]
-    assert set(STAND_IN_FINDERS) == {f for f in DEFAULT_FINDERS if not is_seed_itself(f)}
+def test_a_generator_without_the_local_index_measures_nothing() -> None:
+    measured = measure_generator(None, None, None, FakeGenerator())  # type: ignore[arg-type]
+    assert measured == StandIn(None, None)
+
+
+def test_the_check_methods_and_their_finders() -> None:
+    assert list(METHODS) == ["baseline", "stand_in", "stand_in_personal"]
+    baseline, plain, mine = METHODS.values()
+    assert baseline.stand_in is None and baseline.available() is True
+    assert plain.stand_in == stand_in.FINDERS and plain.available is has_local_index
+    assert mine.stand_in == stand_in_personal.FINDERS and mine.available is has_personal
+    # stand-ins never find the seed itself; only the personal one uses the playlists
+    for finders in (stand_in.FINDERS, stand_in_personal.FINDERS):
+        assert finders and not [f for f in finders if is_seed_itself(f)]
+    assert personal.playlist_stand_in not in stand_in.FINDERS
+    assert (personal.playlist_stand_in, *stand_in.FINDERS) == stand_in_personal.FINDERS
+    assert is_seed_itself(known.in_index) and is_seed_itself(by_name.in_index)
+    assert {f for f in DEFAULT_FINDERS if not is_seed_itself(f)} == set(STAND_IN_FINDERS)
+    assert set(STAND_IN_FINDERS) == set(stand_in_personal.FINDERS)

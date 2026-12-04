@@ -8,6 +8,7 @@ from kwamz_api.apple import AppleMusicClient, DeveloperTokenProvider
 from kwamz_api.auth import TokenVerifier
 from kwamz_api.db import create_pool
 from kwamz_api.generators import load_generator
+from kwamz_api.generators.item2vec import close_searches
 from kwamz_api.generators.methods import METHODS
 from kwamz_api.imports import ImportJobs, ThreadImportJobs, store_from_settings
 from kwamz_api.radio_checks import RadioChecks
@@ -53,6 +54,7 @@ def create_app(
         finally:
             if jobs is not None:
                 jobs.close()
+            close_searches()
             app.state.pool.close()
 
     app = FastAPI(

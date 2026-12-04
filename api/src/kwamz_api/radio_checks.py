@@ -9,7 +9,8 @@ radio couldn't find, and the votes. Nothing here touches likes, bans or listenin
 A forced stand-in method's radio also saves `stand_in_closeness`: the cosine similarity
 of its stand-in to the seed's own vector (null when the model doesn't know the seed), and
 a null `seed_strategy` when it found no stand-in at all. Like the method, these stay in
-the file and never reach the app. Without the local index, forced stand-ins are left out.
+the file and never reach the app. Methods that can't be built here (`available`) are
+left out.
 """
 
 import json
@@ -25,17 +26,16 @@ from uuid import UUID, uuid4
 
 import psycopg
 
-from kwamz_api.generators.methods import (
-    MeasureStandIn,
-    RadioMethod,
-    has_local_index,
-    measure_on_local_index,
-)
+from kwamz_api.generators.apple_search import longer_wait
+from kwamz_api.generators.methods import MeasureStandIn, RadioMethod, measure_generator
 from kwamz_core.radio import GeneratorDeps, RadioGenerator
 from kwamz_core.songs import Song, SongId, get_songs
 
 # The owner's own checks. Other testers (slice 4) get a random id each.
 OWNER = "owner"
+# Every method waits this long for Apple search (normal radios: a few seconds), so
+# answers arriving late don't favour the methods that happen to run later.
+CHECK_SEARCH_WAIT_S = 15.0
 
 
 class CheckNotFound(LookupError):
@@ -69,15 +69,13 @@ class RadioChecks:
         deps: GeneratorDeps,
         methods: Mapping[str, RadioMethod],
         shuffle: Callable[[list[str]], None] = random.shuffle,
-        measure: MeasureStandIn = measure_on_local_index,
-        index_available: Callable[[], bool] = has_local_index,
+        measure: MeasureStandIn = measure_generator,
     ) -> None:
         self._folder = folder
         self._deps = deps
-        # Forced stand-ins need the local index: without one, a check leaves them out.
-        self._methods = {
-            name: m for name, m in methods.items() if m.stand_in is None or index_available()
-        }
+        # A method that can't be built here (a forced stand-in without the local index,
+        # the personal one without the owner's playlists) is left out of checks.
+        self._methods = {name: m for name, m in methods.items() if m.available()}
         self._shuffle = shuffle
         self._measure = measure
         self._generators: dict[str, RadioGenerator] = {}
@@ -101,9 +99,11 @@ class RadioChecks:
         self._shuffle(names)
         radios: list[dict[str, Any]] = []
         for i, name in enumerate(names, start=1):
-            result = self._generator(name).generate(
-                user_id, seed, n=songs_per_radio, exclude=exclude | {seed.id}
-            )
+            generator = self._generator(name)
+            with longer_wait(CHECK_SEARCH_WAIT_S):
+                result = generator.generate(
+                    user_id, seed, n=songs_per_radio, exclude=exclude | {seed.id}
+                )
             tracks = list(dict.fromkeys(t for t in result.tracks if t not in exclude))
             tracks = [t for t in tracks if t != seed.id][:songs_per_radio]
             radio: dict[str, Any] = {
@@ -114,8 +114,8 @@ class RadioChecks:
                 "songs": [str(t) for t in tracks],
                 "short_by": songs_per_radio - len(tracks),
             }
-            if (finders := self._methods[name].stand_in) is not None:
-                stand_in = self._measure(conn, seed, finders)
+            if self._methods[name].stand_in is not None:
+                stand_in = self._measure(conn, seed, user_id, generator)
                 if stand_in.strategy is None:
                     radio["seed_strategy"] = None  # no stand-in at all
                 closeness = stand_in.closeness

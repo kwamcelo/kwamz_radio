@@ -8,7 +8,8 @@ comes up short is shown short, because that is itself a result.
 
 A forced stand-in method (`forced_stand_in`) treats every seed as unknown: it skips the
 finders that find the seed itself, so even a seed the model knows gets a stand-in. For
-those seeds a check also saves how close the stand-in is to the real seed.
+those seeds a check also saves how close the stand-in is to the real seed. A method a
+check can't build here (`available`, e.g. no local index) is left out of the check.
 """
 
 from collections.abc import Callable, Sequence
@@ -17,18 +18,15 @@ from uuid import UUID
 
 import psycopg
 
-from kwamz_api.generators.seeds import (
-    STAND_IN_FINDERS,
-    Fallbacks,
-    SeedContext,
-    SeedFinder,
-    StandIn,
-    measure_stand_in,
-)
+from kwamz_api.generators.seeds import STAND_IN_FINDERS, SeedFinder, StandIn
 from kwamz_core.radio import RADIO_LENGTH, GeneratorDeps, RadioGenerator, RadioResult
 from kwamz_core.songs import Song, SongId
 
-type MeasureStandIn = Callable[[psycopg.Connection, Song, Sequence[SeedFinder]], StandIn]
+type MeasureStandIn = Callable[[psycopg.Connection, Song, UUID, RadioGenerator], StandIn]
+
+
+def _always() -> bool:
+    return True
 
 
 @dataclass(frozen=True)
@@ -38,16 +36,8 @@ class RadioMethod:
     build: Callable[[GeneratorDeps], RadioGenerator]
     # Set for a forced stand-in method: the finders that make its query vector.
     stand_in: Sequence[SeedFinder] | None = None
-
-
-def forced_stand_in(
-    name: str,
-    description: str,
-    build: Callable[[GeneratorDeps, Sequence[SeedFinder]], RadioGenerator],
-    finders: Sequence[SeedFinder] = STAND_IN_FINDERS,
-) -> RadioMethod:
-    """A method built with these finders only (never the seed itself)."""
-    return RadioMethod(name, description, lambda deps: build(deps, finders), stand_in=finders)
+    # Whether the method can be built here; checks leave it out otherwise.
+    available: Callable[[], bool] = _always
 
 
 def has_local_index() -> bool:
@@ -57,17 +47,40 @@ def has_local_index() -> bool:
     return Item2VecSettings().index_dir is not None
 
 
-def measure_on_local_index(
-    conn: psycopg.Connection, seed: Song, finders: Sequence[SeedFinder]
-) -> StandIn:
-    """`measure_stand_in` with the API's local index (nothing found without one)."""
-    from kwamz_api.generators.item2vec import Item2VecSettings, local_index
+def has_personal() -> bool:
+    """The local index and the owner's playlists (ITEM2VEC_PERSONAL_*)."""
+    from kwamz_api.generators.item2vec import Item2VecSettings, personal_from
 
     settings = Item2VecSettings()
-    if (index := local_index(settings)) is None:
-        return StandIn(None, None)
-    fallbacks = Fallbacks(settings.fallback_artists, settings.fallback_songs)
-    return measure_stand_in(SeedContext(conn, seed, index, fallbacks), finders)
+    return settings.index_dir is not None and personal_from(settings) is not None
+
+
+def forced_stand_in(
+    name: str,
+    description: str,
+    build: Callable[[GeneratorDeps, Sequence[SeedFinder]], RadioGenerator],
+    finders: Sequence[SeedFinder] = STAND_IN_FINDERS,
+    available: Callable[[], bool] = has_local_index,
+) -> RadioMethod:
+    """A method built with these finders only (never the seed itself)."""
+    return RadioMethod(
+        name, description, lambda deps: build(deps, finders), stand_in=finders, available=available
+    )
+
+
+def measure_generator(
+    conn: psycopg.Connection, seed: Song, user_id: UUID, generator: RadioGenerator
+) -> StandIn:
+    """The stand-in a forced item2vec generator made for this seed and user (same index,
+    finders and personal playlists), and its closeness to the seed's own vector."""
+    from kwamz_api.generators.item2vec import Item2VecGenerator
+    from kwamz_api.generators.neighbours import LocalNeighbours
+
+    if isinstance(generator, Item2VecGenerator) and isinstance(
+        neighbours := generator.neighbours, LocalNeighbours
+    ):
+        return neighbours.measure_stand_in(conn, seed, generator.fallbacks, user_id)
+    return StandIn(None, None)
 
 
 class NoFill:
@@ -86,9 +99,9 @@ class NoFill:
 
 
 def _all() -> tuple[RadioMethod, ...]:
-    from kwamz_api.generators.methods import baseline, stand_in
+    from kwamz_api.generators.methods import baseline, stand_in, stand_in_personal
 
-    return (baseline.METHOD, stand_in.METHOD)
+    return (baseline.METHOD, stand_in.METHOD, stand_in_personal.METHOD)
 
 
 METHODS: dict[str, RadioMethod] = {m.name: m for m in _all()}
