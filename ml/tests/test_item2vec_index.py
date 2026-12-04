@@ -11,9 +11,10 @@ from gensim.models import KeyedVectors
 
 from kwamz_core.apple import AppleMusicUnavailable
 from kwamz_core.embeddings import EMBEDDING_DIM
-from kwamz_core.song_index import SongIndex
+from kwamz_core.song_index import NAMES_FILE, SongIndex
 from kwamz_core.songs import AppleSong
-from kwamz_ml.item2vec.index import IsrcCache, build_index, fetch_batch
+from kwamz_ml.item2vec.__main__ import main
+from kwamz_ml.item2vec.index import IsrcCache, build_index, fetch_batch, write_names
 from kwamz_ml.item2vec.train import TrainedModel
 
 REC_A = "aaaaaaaa-0000-0000-0000-000000000001"
@@ -130,6 +131,34 @@ def test_index_matches_model_songs_to_apple_by_isrc(
     assert index.row_for(isrc="BADISRC00000") == 1
     np.testing.assert_allclose(index.vector(1), model.vectors[REC_OLD], rtol=1e-6)
     assert index.version == "item2vec-test"
+    # and by title + artist
+    assert index.rows_named("No ISRC", "Odeal").tolist() == [2]
+
+
+def test_names_can_be_added_to_an_index_built_without_them(
+    tmp_path: Path, model: TrainedModel, mb_dir: Path
+) -> None:
+    build(tmp_path, model, mb_dir, FakeApple(APPLE))
+    folder = tmp_path / "out" / "item2vec-test"
+    (folder / NAMES_FILE).unlink()
+    assert SongIndex.load(folder).rows_named("No ISRC", "Odeal").tolist() == []
+
+    assert write_names(folder) == 4
+
+    assert SongIndex.load(folder).rows_named("No ISRC", "Odeal").tolist() == [2]
+
+
+def test_the_names_command_adds_names_to_an_index(
+    tmp_path: Path, model: TrainedModel, mb_dir: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    build(tmp_path, model, mb_dir, FakeApple(APPLE))
+    folder = tmp_path / "out" / "item2vec-test"
+    (folder / NAMES_FILE).unlink()
+
+    main(["names", str(folder)])
+
+    assert "names.parquet written for 4 songs" in capsys.readouterr().out
+    assert SongIndex.load(folder).rows_named("No ISRC", "Odeal").tolist() == [2]
 
 
 def test_a_second_build_asks_apple_nothing_it_already_knows(

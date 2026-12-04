@@ -10,6 +10,10 @@ For every song in the model's vocabulary:
 
 Songs without an ISRC in MusicBrainz, or not on Apple, stay in the index (they can be
 radio seeds and still shape fallbacks) but are never offered as neighbours.
+
+3. A hash of every normalised title (names.parquet), so a seed with no MBID, Apple ID or
+   ISRC match can be found by title + artist. `write_names` adds it to an index built
+   before it existed, from items.parquet alone.
 """
 
 import json
@@ -36,7 +40,9 @@ from kwamz_core.song_index import (
     ITEMS_FILE,
     ITEMS_SCHEMA,
     META_FILE,
+    NAMES_FILE,
     VECTORS_FILE,
+    name_table,
 )
 from kwamz_core.songs import AppleSong
 from kwamz_ml.item2vec.train import TrainedModel
@@ -275,6 +281,18 @@ def _choose_apple(
     return best, [s.isrc if s else None for s in best]
 
 
+def _write_names(titles: pa.ChunkedArray, folder: Path) -> int:
+    hashed = name_table(t for chunk in titles.chunks for t in chunk.to_pylist())
+    pq.write_table(hashed, folder / NAMES_FILE, compression="zstd")
+    return len(titles)
+
+
+def write_names(folder: Path) -> int:
+    """Add names.parquet to an existing index folder. Returns how many titles."""
+    titles = pq.read_table(folder / ITEMS_FILE, columns=["title"])["title"]
+    return _write_names(titles, folder)
+
+
 def build_index(
     model: TrainedModel,
     mb_dir: Path,
@@ -331,6 +349,7 @@ def build_index(
         work / ISRCS_FILE,
         compression="zstd",
     )
+    _write_names(table["title"], work)
     playable = pc.is_valid(table["apple_id"])
     report = IndexReport(
         version=model.version,

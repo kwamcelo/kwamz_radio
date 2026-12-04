@@ -61,10 +61,11 @@ def find_seed(ctx: SeedContext, finders: Sequence[SeedFinder]) -> FoundSeed | No
 
 
 def _default_finders() -> tuple[SeedFinder, ...]:
-    from kwamz_api.generators.seeds import artist, genre, known
+    from kwamz_api.generators.seeds import artist, by_name, genre, known
 
     return (
         known.in_index,
+        by_name.in_index,
         artist.same_artist,
         artist.similar_artists,
         artist.artists_sharing_tags,
