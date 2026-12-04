@@ -21,7 +21,7 @@ from kwamz_api.generators.item2vec import (
     neighbours_from,
     personal_from,
 )
-from kwamz_api.generators.methods import NoFill, RadioMethod
+from kwamz_api.generators.methods import NoFill, RadioMethod, stand_in_personal
 from kwamz_api.generators.neighbours import LocalNeighbours, PgNeighbours
 from kwamz_api.generators.seeds import Fallbacks, Personal, SeedContext
 from kwamz_api.generators.seeds.personal import tight_group
@@ -224,6 +224,38 @@ def test_another_id_of_the_seed_is_not_in_its_group(world: World, tmp_path: Path
     # Two IDs of one other song in the model: it counts once.
     twice = playlists.with_same_songs([[ids[1], ids[2]]])
     assert len(tight(index, twice, 25)) == 3
+
+
+def test_a_forced_personal_stand_in_never_uses_the_seed_it_knows(
+    world: World, db: psycopg.Connection, tmp_path: Path
+) -> None:
+    p = Playlists(world)
+    isrc = f"QZ{world.tag}".upper()
+    seed_row = world.item("Known", "Someone", p.elsewhere, isrc=isrc)
+    # The same recording under another Apple ID, in the same playlists as the seed.
+    twin = world.item("Known (Single)", "Someone", p.elsewhere, isrc=isrc)
+    seed_id, twin_id = world.items[seed_row]["apple_id"], world.items[twin]["apple_id"]
+    seed = world.app_song("Known", "Someone", apple_id=seed_id)
+    ids = [world.items[r]["apple_id"] for r in p.near[:6]]
+    playlists = PersonalPlaylists.from_playlists(
+        [[seed_id, twin_id, *ids[:4]], [seed_id, twin_id, *ids[2:]]]
+    )
+    personal = Personal(OWNER, playlists, 6, 0.5)
+    folder = write_index(tmp_path / "index", world.items, world.vectors)
+    neighbours = LocalNeighbours(
+        SongIndex.load(folder), finders=stand_in_personal.FINDERS, personal=personal
+    )
+    fallbacks = Fallbacks(10, 50)
+    ctx = SeedContext(db, seed, neighbours.index, fallbacks, OWNER, personal)
+
+    group = {item.row for item, _ in tight_group(ctx)}
+    measured = neighbours.measure_stand_in(db, seed, fallbacks, OWNER)
+    someone_else = neighbours.measure_stand_in(db, seed, fallbacks, uuid.uuid4())
+
+    assert group and group <= set(p.near[:6])  # never the seed or its twin
+    assert measured.strategy == "fallback_personal"
+    assert measured.closeness is not None and measured.closeness < 0.5
+    assert someone_else.strategy != "fallback_personal"
 
 
 def test_personal_playlists_load_from_settings(tmp_path: Path, world: World) -> None:

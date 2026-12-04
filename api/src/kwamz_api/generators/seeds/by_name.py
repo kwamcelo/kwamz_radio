@@ -8,22 +8,28 @@ the seed's title and artist (`SongIndex.rows_named`):
 3. then the most-listened copy wins: its vector is the best trained.
 """
 
-from kwamz_api.generators.seeds import FoundSeed, SeedContext
+from kwamz_api.generators.seeds import FoundSeed, SeedContext, finds_seed_itself
 from kwamz_core.song_index import IndexItem, credited_names
 from kwamz_core.songs import Song
 
 LENGTH_TOLERANCE_MS = 10_000
 
 
+@finds_seed_itself
 def in_index(ctx: SeedContext) -> FoundSeed | None:
-    rows = ctx.index.rows_named(ctx.seed.title, ctx.seed.artist)
+    rows = ctx.named_rows()
     if (best := best_copy(ctx.seed, ctx.index.items(rows))) is None:
         return None
     return FoundSeed("direct", ctx.index.vector(best.row))
 
 
+def copies(seed: Song, items: list[IndexItem]) -> list[IndexItem]:
+    """The songs named like the seed that are about its length (step 1)."""
+    return [i for i in items if _length_fits(seed.duration_ms, i.duration_ms)]
+
+
 def best_copy(seed: Song, items: list[IndexItem]) -> IndexItem | None:
-    near = [i for i in items if _length_fits(seed.duration_ms, i.duration_ms)]
+    near = copies(seed, items)
     if not near:
         return None
     artists = credited_names(seed.artist)

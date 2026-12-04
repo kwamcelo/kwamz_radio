@@ -56,7 +56,7 @@ from kwamz_api.generators.neighbours import (
     Neighbours,
     PgNeighbours,
 )
-from kwamz_api.generators.seeds import Personal
+from kwamz_api.generators.seeds import DEFAULT_FINDERS, FoundSeed, Personal, SeedFinder
 from kwamz_api.generators.seeds.personal import MIN_GROUP
 from kwamz_core.personal import PersonalPlaylists
 from kwamz_core.radio import (
@@ -232,9 +232,15 @@ def close_searches() -> None:
 
 
 def neighbours_from(
-    settings: Item2VecSettings, catalog: Catalog | SongSearch | None = None
+    settings: Item2VecSettings,
+    catalog: Catalog | SongSearch | None = None,
+    finders: Sequence[SeedFinder] | None = None,
 ) -> Neighbours:
+    """The local index when there is one, else the database. Seed finders other than
+    the default ones (`finders`) need the local index."""
     if settings.index_dir is None:
+        if finders is not None:
+            raise ValueError("these seed finders need the local song index (ITEM2VEC_INDEX_DIR)")
         if settings.personal_dir is not None:
             log.warning("ITEM2VEC_PERSONAL_DIR needs ITEM2VEC_INDEX_DIR: not used")
         return PgNeighbours()
@@ -245,6 +251,7 @@ def neighbours_from(
         search = _apple_search(path, catalog)
     return LocalNeighbours(
         _load_index(folder, unmatched=search is not None),
+        finders=DEFAULT_FINDERS if finders is None else finders,
         search=search,
         search_neighbours=settings.apple_search_neighbours,
         personal=personal_from(settings),
@@ -269,6 +276,14 @@ class Item2VecGenerator:
         # names the model behind the latest radio.
         self.version = f"{NO_MODEL}+{RERANKER_VERSION}"
 
+    @property
+    def neighbours(self) -> Neighbours:
+        return self._neighbours
+
+    @property
+    def fallbacks(self) -> Fallbacks:
+        return Fallbacks(self._settings.fallback_artists, self._settings.fallback_songs)
+
     def generate(
         self,
         user_id: UUID,
@@ -276,18 +291,28 @@ class Item2VecGenerator:
         n: int = RADIO_LENGTH,
         exclude: frozenset[SongId] = frozenset(),
     ) -> RadioResult:
+        return self.generate_traced(user_id, seed, n, exclude)[0]
+
+    def generate_traced(
+        self,
+        user_id: UUID,
+        seed: Song,
+        n: int = RADIO_LENGTH,
+        exclude: frozenset[SongId] = frozenset(),
+    ) -> tuple[RadioResult, FoundSeed | None]:
+        """`generate`, plus the query vector the radio started from (None: none found)."""
         strategy: SeedStrategy | None = None
+        query: FoundSeed | None = None
         picked: list[Candidate] = []
         s = self._settings
         exclude = exclude | {seed.id}
         with self._pool.connection() as conn:
             version = f"{self._neighbours.model_version(conn)}+{RERANKER_VERSION}"
             self.version = version
-            found = self._neighbours.query_vector(
-                conn, seed, Fallbacks(s.fallback_artists, s.fallback_songs), user_id
-            )
+            found = self._neighbours.query_vector(conn, seed, self.fallbacks, user_id)
             if found is not None:
                 strategy, vector = found
+                query = FoundSeed(strategy, vector)
                 affinity = self._affinity(conn, user_id)
                 candidates = self._neighbours.nearest(conn, vector, exclude, s.candidates)
                 # Once per radio: the widened pass below reuses what Apple search found.
@@ -306,9 +331,10 @@ class Item2VecGenerator:
             tracks = self._fill_up(user_id, seed, n, exclude, picked)
         # Nothing in item2vec space to go on: the radio is the dummy's, which starts from
         # the seed's artist.
-        return RadioResult(
+        result = RadioResult(
             tracks=tracks, seed_strategy=strategy or "fallback_artist", model_version=version
         )
+        return result, query
 
     def _fill_up(
         self,

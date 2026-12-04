@@ -34,7 +34,10 @@ from kwamz_api.generators.seeds import (
     Personal,
     SeedContext,
     SeedFinder,
+    StandIn,
+    closeness_to_seed,
     find_seed,
+    measure_stand_in,
 )
 from kwamz_core.embeddings import active_model, parse_pgvector, to_pgvector
 from kwamz_core.radio import SeedStrategy
@@ -254,9 +257,30 @@ class LocalNeighbours:
         fallbacks: Fallbacks,
         user_id: UUID | None = None,
     ) -> tuple[SeedStrategy, Vector] | None:
-        ctx = SeedContext(conn, seed, self.index, fallbacks, user_id, self.personal)
-        found = find_seed(ctx, self.finders)
+        found = find_seed(self._context(conn, seed, fallbacks, user_id), self.finders)
         return (found.strategy, found.vector) if found is not None else None
+
+    def measure_stand_in(
+        self,
+        conn: psycopg.Connection,
+        seed: Song,
+        fallbacks: Fallbacks,
+        user_id: UUID | None = None,
+    ) -> StandIn:
+        """The stand-in these finders make for this seed and user, and how close it is to
+        the seed's own vector (`seeds.measure_stand_in`)."""
+        return measure_stand_in(self._context(conn, seed, fallbacks, user_id), self.finders)
+
+    def closeness(
+        self, conn: psycopg.Connection, seed: Song, vector: Vector, fallbacks: Fallbacks
+    ) -> float | None:
+        """For radio checks: how close a radio's query vector is to the seed's own."""
+        return closeness_to_seed(self._context(conn, seed, fallbacks, None), vector)
+
+    def _context(
+        self, conn: psycopg.Connection, seed: Song, fallbacks: Fallbacks, user_id: UUID | None
+    ) -> SeedContext:
+        return SeedContext(conn, seed, self.index, fallbacks, user_id, self.personal)
 
     def _excluded(
         self, conn: psycopg.Connection, exclude: frozenset[SongId]

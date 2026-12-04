@@ -44,7 +44,10 @@ def tight_group(ctx: SeedContext) -> list[tuple[IndexItem, float]]:
         return []
     same = ctx.personal.playlists.same
     found: dict[str, IndexItem] = {}
-    for item in ctx.index.items(ctx.index.rows_matching(apple_ids=weights)):
+    rows = ctx.index.rows_matching(apple_ids=weights)
+    # Never the seed itself (a forced stand-in for a seed the model knows).
+    rows = np.setdiff1d(rows, ctx.own_rows())
+    for item in ctx.index.items(rows):
         a = item.apple_id
         # one row per song, whichever of its Apple IDs the model has
         if a is not None and a not in found and not any(b in found for b in same.get(a, ())):
@@ -77,6 +80,7 @@ def _artist_mean(ctx: SeedContext) -> Vector | None:
     rows = index.artist_rows(artist_mbid=str(artist_mbid)) if artist_mbid else None
     if rows is None or len(rows) == 0:
         rows = index.artist_rows(artist=ctx.seed.artist)
+    rows = np.setdiff1d(rows, ctx.own_rows())  # never the seed itself
     return index.mean_vector(rows) if len(rows) >= MIN_ARTIST_SONGS else None
 
 

@@ -7,5 +7,5 @@ from kwamz_api.generators.seeds import FoundSeed, SeedContext
 def apple_genres(ctx: SeedContext) -> FoundSeed | None:
     if not (genres := genres_of(ctx.seed)):
         return None
-    mean = ctx.index.mean_vector(ctx.index.genre_rows(genres))
+    mean = ctx.mean(ctx.index.genre_rows(genres))
     return FoundSeed("fallback_genre", mean) if mean is not None else None

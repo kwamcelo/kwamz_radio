@@ -235,9 +235,19 @@ class SongIndex:
                 return int(self._isrcs["row"][at].as_py())
         return None
 
-    def rows_matching(self, *, apple_ids: Iterable[str] = (), mbids: Iterable[str] = ()) -> Rows:
-        """Rows whose Apple ID or MBID is among these (e.g. a user's banned songs)."""
+    def rows_matching(
+        self,
+        *,
+        apple_ids: Iterable[str] = (),
+        mbids: Iterable[str] = (),
+        isrcs: Iterable[str] = (),
+    ) -> Rows:
+        """Rows whose Apple ID, MBID or ISRC is among these (e.g. a user's banned songs)."""
         mask = np.zeros(len(self), dtype=bool)
+        if isrcs := [i.upper() for i in isrcs]:
+            hit = pc.is_in(self._isrcs["isrc"], value_set=pa.array(isrcs, pa.string()))
+            rows = pc.filter(self._isrcs["row"], pc.fill_null(hit, False)).to_numpy()
+            mask[rows.astype(np.int64)] = True
         if apple_ids := list(apple_ids):
             hit = pc.is_in(self._items["apple_id"], value_set=pa.array(apple_ids, pa.string()))
             mask |= pc.fill_null(hit, False).to_numpy(zero_copy_only=False)
