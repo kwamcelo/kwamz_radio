@@ -9,8 +9,10 @@ a folder on disk instead (written by `python -m kwamz_ml.item2vec index`):
                      when matched by ISRC, the Apple Music song (ITEMS_SCHEMA)
     isrcs.parquet    isrc -> row, every ISRC MusicBrainz lists for a model song
 
-Only songs with an Apple ID are ever returned as neighbours. Nothing here touches the
-database: a song gets a `songs` row only when a radio picks it (see the generator).
+Only songs with an Apple ID are returned as neighbours. Loaded with `unmatched=True`, it
+also finds the nearest songs without one (for an Apple search by artist + title at radio
+time). Nothing here touches the database: a song gets a `songs` row only when a radio
+picks it (see the generator).
 """
 
 import json
@@ -51,6 +53,11 @@ ISRCS_SCHEMA = pa.schema(
     [pa.field("isrc", pa.string(), nullable=False), pa.field("row", pa.int32(), nullable=False)]
 )
 
+# Rows read from disk at a time when building the unmatched songs' vectors.
+CHUNK_ROWS = 1_000_000
+# Rows converted to float32 at a time when scoring them.
+MATMUL_ROWS = 65_536
+
 type Vector = npt.NDArray[np.float32]
 type Rows = npt.NDArray[np.int64]
 
@@ -78,10 +85,13 @@ def _unit_rows(matrix: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
 
 class SongIndex:
     """Loaded once per process. Lookups scan Arrow columns (tens of milliseconds over
-    millions of rows), which is fine at a few per radio and needs no extra memory."""
+    millions of rows), which is fine at a few per radio and needs no extra memory.
+
+    `unmatched=True` also keeps the unit vectors of every song without an Apple ID but
+    with a title and artist, in float16 (~1.1 GB for 8.5 M songs, a few seconds to load)."""
 
     def __init__(self, meta: dict[str, Any], vectors: npt.NDArray[np.float32], items: pa.Table,
-                 isrcs: pa.Table) -> None:  # fmt: skip
+                 isrcs: pa.Table, *, unmatched: bool = False) -> None:  # fmt: skip
         if len(vectors) != items.num_rows:
             raise ValueError(f"{len(vectors)} vectors for {items.num_rows} items")
         self.meta = meta
@@ -95,14 +105,31 @@ class SongIndex:
         )
         self._unit = _unit_rows(np.asarray(vectors[self._playable], dtype=np.float32))
         self._artist_lower: pa.ChunkedArray | None = None
+        self._unmatched: Rows = np.empty(0, dtype=np.int64)
+        self._unmatched_unit = np.empty((0, vectors.shape[1]), dtype=np.float16)
+        if unmatched:
+            self._load_unmatched()
 
     @classmethod
-    def load(cls, folder: Path) -> "SongIndex":
+    def load(cls, folder: Path, *, unmatched: bool = False) -> "SongIndex":
         meta = json.loads((folder / META_FILE).read_text())
         vectors = np.load(folder / VECTORS_FILE, mmap_mode="r")
         items = pq.read_table(folder / ITEMS_FILE, schema=ITEMS_SCHEMA)
         isrcs = pq.read_table(folder / ISRCS_FILE, schema=ISRCS_SCHEMA)
-        return cls(meta, vectors, items, isrcs)
+        return cls(meta, vectors, items, isrcs, unmatched=unmatched)
+
+    def _load_unmatched(self) -> None:
+        def valid(column: str) -> npt.NDArray[np.bool_]:
+            return pc.is_valid(self._items[column]).to_numpy(zero_copy_only=False)
+
+        self._unmatched = np.flatnonzero(~valid("apple_id") & valid("title") & valid("artist"))
+        unit = np.empty((len(self._unmatched), self._vectors.shape[1]), dtype=np.float16)
+        for start in range(0, len(self._unmatched), CHUNK_ROWS):
+            rows = self._unmatched[start : start + CHUNK_ROWS]
+            unit[start : start + len(rows)] = _unit_rows(
+                np.asarray(self._vectors[rows], dtype=np.float32)
+            )
+        self._unmatched_unit = unit
 
     def __len__(self) -> int:
         return self._items.num_rows
@@ -215,7 +242,36 @@ class SongIndex:
         if exclude is not None and len(exclude):
             at, inside = self._positions(np.asarray(exclude))
             sims[at[inside]] = -np.inf
-        k = min(k, len(sims))
-        top = np.argpartition(-sims, k - 1)[:k]
-        top = top[np.argsort(-sims[top], kind="stable")]
-        return [(int(self._playable[i]), float(sims[i])) for i in top if np.isfinite(sims[i])]
+        return _top(self._playable, sims, k)
+
+    def nearest_unmatched(
+        self, vector: Vector, k: int, exclude: Rows | None = None
+    ) -> list[tuple[int, float]]:
+        """Like `nearest`, among the songs without an Apple ID that have a title and
+        artist to search Apple for. Empty unless loaded with `unmatched=True`."""
+        norm = float(np.linalg.norm(vector))
+        if norm == 0 or k <= 0 or len(self._unmatched) == 0:
+            return []
+        query = np.asarray(vector, dtype=np.float32) / norm
+        sims = np.empty(len(self._unmatched), dtype=np.float32)
+        # float16 -> float32 in small blocks that stay in the CPU cache (~10x faster
+        # than one big conversion, and float16 matmul has no fast path in numpy).
+        block = np.empty((MATMUL_ROWS, len(query)), dtype=np.float32)
+        for start in range(0, len(sims), MATMUL_ROWS):
+            chunk = self._unmatched_unit[start : start + MATMUL_ROWS]
+            buf = block[: len(chunk)]
+            buf[...] = chunk
+            np.matmul(buf, query, out=sims[start : start + len(chunk)])
+        if exclude is not None and len(exclude):
+            sims[np.isin(self._unmatched, exclude)] = -np.inf
+        return _top(self._unmatched, sims, k)
+
+
+def _top(rows: Rows, sims: npt.NDArray[np.floating[Any]], k: int) -> list[tuple[int, float]]:
+    """The k best (row, similarity) pairs, best first, skipping excluded (-inf) ones."""
+    k = min(k, len(sims))
+    if k <= 0:
+        return []
+    top = np.argpartition(-sims, k - 1)[:k]
+    top = top[np.argsort(-sims[top], kind="stable")]
+    return [(int(rows[i]), float(sims[i])) for i in top if np.isfinite(sims[i])]
