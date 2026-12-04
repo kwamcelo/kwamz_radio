@@ -3,6 +3,8 @@
 1. Query vector. The seed's own ("direct"): from `songs.embedding`, or with the local
    index (ITEM2VEC_INDEX_DIR) the model song with the seed's MBID, Apple ID or ISRC (an
    Apple-only seed is linked to that MBID on the way). Without one, in order:
+   - "fallback_personal" (the owner's radios, local index only): the weighted mean of
+     the songs sharing the most of the owner's playlists with the seed;
    - "fallback_artist": the mean of the seed artist's songs;
    - "fallback_similar_artist": the mean over the seed artist's most similar artists
      (`similar_artists`) of each artist's mean song;
@@ -31,6 +33,7 @@ from uuid import UUID
 
 import psycopg
 from psycopg_pool import ConnectionPool
+from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from kwamz_api.generators.dummy import DummyGenerator, title_key
@@ -42,6 +45,9 @@ from kwamz_api.generators.neighbours import (
     Neighbours,
     PgNeighbours,
 )
+from kwamz_api.generators.seeds import Personal
+from kwamz_api.generators.seeds.personal import MIN_GROUP
+from kwamz_core.personal import PersonalPlaylists
 from kwamz_core.radio import RADIO_LENGTH, GeneratorDeps, RadioGenerator, RadioResult, SeedStrategy
 from kwamz_core.song_index import SongIndex
 from kwamz_core.songs import Song, SongId, get_songs
@@ -80,6 +86,16 @@ class Item2VecSettings(BaseSettings):
     # Fallback query vectors are averaged over at most this many artists / songs.
     fallback_artists: int = 10
     fallback_songs: int = 50
+
+    # The owner's playlists (`python -m kwamz_pipeline.personal playlists`), e.g.
+    # data/personal, and the owner's app user id: only the owner's radios use them, for
+    # seeds outside the model ("fallback_personal"). Needs index_dir. Unset: not used.
+    personal_dir: Path | None = None
+    personal_owner: UUID | None = None
+    # The stand-in averages the songs sharing the most playlists with the seed, at most
+    # this many, and is dropped if its cosine to the seed artist's songs is below this.
+    personal_group: int = Field(default=25, ge=MIN_GROUP)
+    personal_min_artist_similarity: float = 0.5
 
 
 def artist_key(artist: str) -> str:
@@ -149,9 +165,34 @@ def _load_index(folder: Path) -> SongIndex:
     return index
 
 
+@cache
+def _load_personal(folder: Path) -> PersonalPlaylists:
+    playlists = PersonalPlaylists.load(folder)
+    log.info("personal: %d playlists, %d songs", len(playlists.sizes), len(playlists.songs))
+    return playlists
+
+
+def personal_from(settings: Item2VecSettings) -> Personal | None:
+    if settings.personal_dir is None:
+        return None
+    if settings.personal_owner is None:
+        log.warning("ITEM2VEC_PERSONAL_DIR is set without ITEM2VEC_PERSONAL_OWNER: not used")
+        return None
+    return Personal(
+        owner=settings.personal_owner,
+        playlists=_load_personal(settings.personal_dir.resolve()),
+        group=settings.personal_group,
+        min_artist_similarity=settings.personal_min_artist_similarity,
+    )
+
+
 def neighbours_from(settings: Item2VecSettings) -> Neighbours:
     if settings.index_dir is not None:
-        return LocalNeighbours(_load_index(settings.index_dir.resolve()))
+        return LocalNeighbours(
+            _load_index(settings.index_dir.resolve()), personal=personal_from(settings)
+        )
+    if settings.personal_dir is not None:
+        log.warning("ITEM2VEC_PERSONAL_DIR needs ITEM2VEC_INDEX_DIR: not used")
     return PgNeighbours()
 
 
@@ -188,7 +229,7 @@ class Item2VecGenerator:
             version = f"{self._neighbours.model_version(conn)}+{RERANKER_VERSION}"
             self.version = version
             found = self._neighbours.query_vector(
-                conn, seed, Fallbacks(s.fallback_artists, s.fallback_songs)
+                conn, seed, Fallbacks(s.fallback_artists, s.fallback_songs), user_id
             )
             if found is not None:
                 strategy, vector = found

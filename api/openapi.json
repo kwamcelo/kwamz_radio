@@ -597,7 +597,8 @@
           "direct",
           "fallback_artist",
           "fallback_similar_artist",
-          "fallback_genre"
+          "fallback_genre",
+          "fallback_personal"
         ],
         "type": "string"
       },
