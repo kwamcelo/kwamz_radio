@@ -307,7 +307,7 @@ export interface components {
             seed_song_id: components["schemas"]["SongId"];
             /**
              * Songs Per Radio
-             * @default 19
+             * @default 20
              */
             songs_per_radio: number;
         };

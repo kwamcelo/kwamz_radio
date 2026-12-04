@@ -175,7 +175,10 @@ _NON_WORD = re.compile(r"[^\w]+")
 
 
 def normalize(text: str) -> str:
-    """Lowercase, no accents, punctuation or "feat." credits, "&" read as "and"."""
+    """Lowercase, no accents, punctuation or "feat." credits, "&" read as "and".
+
+    The local song index's names.parquet hashes titles normalised by this: after a
+    change, rerun `python -m kwamz_ml.item2vec names <index folder>`."""
     text = unicodedata.normalize("NFKD", text)
     text = "".join(c for c in text if not unicodedata.combining(c)).casefold()
     text = _REMASTER.sub("", _TRAILING_FEAT.sub("", _BRACKETED_FEAT.sub("", text)))

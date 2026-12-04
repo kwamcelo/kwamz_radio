@@ -6,13 +6,16 @@
   song. A picked song gets its `songs` row only when a radio uses it, so the database
   stays small however many songs the model knows. Its query vector comes from the
   seed finders in `kwamz_api.generators.seeds`, tried in order (with the owner's
-  playlists, when loaded, for the owner's radios).
+  playlists, when loaded, for the owner's radios). With an `AppleSearch`, the nearest
+  songs the index has no Apple ID for are looked up on Apple Music by artist + title,
+  and those found join the candidates.
 
 Both answer the same three questions: the query vector for a seed (its own, else a
 fallback), the playable songs nearest to a vector, and the `songs` ids of the picks.
 Nothing here ranks by popularity: fallbacks average over artists or genres as a whole.
 """
 
+import math
 import uuid
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
@@ -23,6 +26,7 @@ import numpy as np
 import psycopg
 
 from kwamz_api.generators import lookups
+from kwamz_api.generators.apple_search import AppleSearch, SearchQuery
 from kwamz_api.generators.lookups import parse_uuid
 from kwamz_api.generators.seeds import (
     DEFAULT_FINDERS,
@@ -35,8 +39,8 @@ from kwamz_api.generators.seeds import (
 from kwamz_core.embeddings import active_model, parse_pgvector, to_pgvector
 from kwamz_core.radio import SeedStrategy
 from kwamz_core.resolver import ResolvedSong, upsert_resolved_song
-from kwamz_core.song_index import SongIndex, Vector
-from kwamz_core.songs import Song, SongId
+from kwamz_core.song_index import Rows, SongIndex, Vector
+from kwamz_core.songs import AppleSong, Song, SongId
 
 NO_MODEL = "item2vec-none"
 # pgvector caps hnsw.ef_search at 1000.
@@ -51,6 +55,8 @@ class Candidate:
     similarity: float  # cosine similarity to the query vector, in [-1, 1]
     listen_count: int
     row: int | None = None  # local index row, None for database candidates
+    apple_id: str | None = None  # local candidates: the Apple song it plays as
+    apple: AppleSong | None = None  # found by Apple search: the index has no Apple ID
 
 
 class Neighbours(Protocol):
@@ -67,6 +73,19 @@ class Neighbours(Protocol):
     def nearest(
         self, conn: psycopg.Connection, vector: Vector, exclude: frozenset[SongId], k: int
     ) -> list[Candidate]: ...
+
+    def searched(
+        self,
+        conn: psycopg.Connection,
+        vector: Vector,
+        exclude: frozenset[SongId],
+        candidates: Sequence[Candidate],
+        n: int,
+        budget_s: float,
+    ) -> list[Candidate]:
+        """More candidates, found by searching Apple for close songs it has no Apple ID
+        for, waiting at most `budget_s`. Asked once per radio."""
+        ...
 
     def store(self, conn: psycopg.Connection, picked: Sequence[Candidate]) -> list[Candidate]:
         """The picks with their `songs` ids (adding rows as needed)."""
@@ -187,6 +206,17 @@ class PgNeighbours:
         ).fetchall()
         return [Candidate(r[0], r[1], r[2], float(r[3]), r[4]) for r in rows]
 
+    def searched(
+        self,
+        conn: psycopg.Connection,
+        vector: Vector,
+        exclude: frozenset[SongId],
+        candidates: Sequence[Candidate],
+        n: int,
+        budget_s: float,
+    ) -> list[Candidate]:
+        return []
+
     def store(self, conn: psycopg.Connection, picked: Sequence[Candidate]) -> list[Candidate]:
         return list(picked)
 
@@ -199,10 +229,17 @@ class LocalNeighbours:
         self,
         index: SongIndex,
         finders: Sequence[SeedFinder] = DEFAULT_FINDERS,
+        search: AppleSearch | None = None,
+        search_neighbours: int = 0,
         personal: Personal | None = None,
     ) -> None:
+        """With `search`, up to `search_neighbours` of the nearest songs without an
+        Apple ID are looked up per radio (see `searched`). `personal`: the owner's
+        playlists, for the owner's radios."""
         self.index = index
         self.finders = finders
+        self.search = search
+        self.search_neighbours = search_neighbours
         self.personal = personal
         # Stand-in ids for candidates without a `songs` row, stable per index row.
         self._namespace = uuid.uuid5(uuid.NAMESPACE_URL, f"kwamz-index:{index.version}")
@@ -221,15 +258,21 @@ class LocalNeighbours:
         found = find_seed(ctx, self.finders)
         return (found.strategy, found.vector) if found is not None else None
 
-    def nearest(
-        self, conn: psycopg.Connection, vector: Vector, exclude: frozenset[SongId], k: int
-    ) -> list[Candidate]:
+    def _excluded(
+        self, conn: psycopg.Connection, exclude: frozenset[SongId]
+    ) -> tuple[Rows, set[str]]:
+        """Index rows to skip for these songs, and their Apple IDs."""
         known = conn.execute(
             "select apple_id, mbid::text from songs where id = any(%s)", (list(exclude),)
         ).fetchall()
-        skip = self.index.rows_matching(
-            apple_ids=[a for a, _ in known if a], mbids=[m for _, m in known if m]
-        )
+        apple_ids = {a for a, _ in known if a}
+        skip = self.index.rows_matching(apple_ids=apple_ids, mbids=[m for _, m in known if m])
+        return skip, apple_ids
+
+    def nearest(
+        self, conn: psycopg.Connection, vector: Vector, exclude: frozenset[SongId], k: int
+    ) -> list[Candidate]:
+        skip, _ = self._excluded(conn, exclude)
         found = self.index.nearest(vector, k, exclude=skip)
         items = self.index.items([row for row, _ in found])
         seen: set[str] = set()
@@ -247,11 +290,63 @@ class LocalNeighbours:
                     similarity=similarity,
                     listen_count=item.listens,
                     row=row,
+                    apple_id=item.apple_id,
                 )
             )
         return candidates
 
+    def searched(
+        self,
+        conn: psycopg.Connection,
+        vector: Vector,
+        exclude: frozenset[SongId],
+        candidates: Sequence[Candidate],
+        n: int,
+        budget_s: float,
+    ) -> list[Candidate]:
+        """Songs without an Apple ID in the index that are closer than the candidate at
+        2 x n (the weakest when there are fewer) and that Apple search finds. None to
+        look up, none waited for: a radio with enough close playable songs costs no
+        lookups. Title and artist stay the index's (artist spacing, likes and bans);
+        Apple's data only goes into the stored `songs` row."""
+        if self.search is None or self.search_neighbours <= 0:
+            return []
+        close = candidates[: 2 * n]
+        cutoff = close[-1].similarity if close else -math.inf
+        skip, excluded_apple_ids = self._excluded(conn, exclude)
+        found = [
+            (row, sim)
+            for row, sim in self.index.nearest_unmatched(vector, self.search_neighbours, skip)
+            if sim > cutoff
+        ]
+        if not found:
+            return []
+        items = self.index.items([row for row, _ in found])
+        queries = [SearchQuery(i.artist or "", i.title or "", i.duration_ms) for i in items]
+        answers = self.search.find(queries, budget_s)
+        seen = excluded_apple_ids | {c.apple_id for c in candidates if c.apple_id}
+        extra: list[Candidate] = []
+        for (row, similarity), item, song in zip(found, items, answers, strict=True):
+            if song is None or song.apple_id in seen:
+                continue
+            seen.add(song.apple_id)
+            extra.append(
+                Candidate(
+                    id=uuid.uuid5(self._namespace, str(row)),
+                    title=item.title or "",
+                    artist=item.artist or "",
+                    similarity=similarity,
+                    listen_count=item.listens,
+                    row=row,
+                    apple_id=song.apple_id,
+                    apple=song,
+                )
+            )
+        return extra
+
     def store(self, conn: psycopg.Connection, picked: Sequence[Candidate]) -> list[Candidate]:
+        """Candidates whose `songs` row can't carry their Apple ID (the MBID's row is
+        another one) are given the row that has it."""
         rows = [c.row for c in picked if c.row is not None]
         items = {i.row: i for i in self.index.items(rows)}
         stored: list[Candidate] = []
@@ -260,14 +355,27 @@ class LocalNeighbours:
                 stored.append(c)
                 continue
             item = items[c.row]
-            song = upsert_resolved_song(
-                conn,
-                ResolvedSong(
+            if (apple := c.apple) is not None:  # found by search: Apple's data
+                resolved = ResolvedSong(
+                    mbid=parse_uuid(item.mbid), isrc=apple.isrc, apple_id=apple.apple_id,
+                    title=apple.title, artist=apple.artist,
+                    artist_mbid=parse_uuid(item.artist_mbid),
+                    duration_ms=apple.duration_ms or item.duration_ms, genres=apple.genres,
+                )  # fmt: skip
+            else:
+                resolved = ResolvedSong(
                     mbid=parse_uuid(item.mbid), isrc=item.isrc, apple_id=item.apple_id,
                     title=item.title or "", artist=item.artist or "",
                     artist_mbid=parse_uuid(item.artist_mbid), duration_ms=item.duration_ms,
                     genres=item.genres,
-                ),
-            )  # fmt: skip
-            stored.append(replace(c, id=song.id))
+                )  # fmt: skip
+            song = upsert_resolved_song(conn, resolved)
+            song_id: SongId | None = song.id
+            if resolved.apple_id and song.apple_id != resolved.apple_id:
+                row = conn.execute(
+                    "select id from songs where apple_id = %s", (resolved.apple_id,)
+                ).fetchone()
+                song_id = row[0] if row else None
+            if song_id is not None:
+                stored.append(replace(c, id=song_id))
         return stored
