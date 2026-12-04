@@ -2,6 +2,8 @@ import type { ReactNode } from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 
+import { useMiniPlayerShown } from "./MiniPlayer";
+
 type Action = { label: string; onPress: () => void; testID?: string };
 
 type Props = {
@@ -13,12 +15,17 @@ type Props = {
 
 /**
  * A full screen kept clear of the notch / Dynamic Island, the status bar and the home
- * indicator on every iPhone, with an optional top bar.
+ * indicator on every iPhone, with an optional top bar. While the mini player shows, it
+ * sits below the screen and keeps clear of the home indicator instead.
  */
 export function Screen({ title, left, right, children }: Props) {
   const hasBar = Boolean(title || left || right);
+  const miniPlayer = useMiniPlayerShown();
   return (
-    <SafeAreaView style={styles.screen} edges={["top", "bottom", "left", "right"]}>
+    <SafeAreaView
+      style={styles.screen}
+      edges={miniPlayer ? ["top", "left", "right"] : ["top", "bottom", "left", "right"]}
+    >
       {hasBar && (
         <View style={styles.bar}>
           <View style={styles.side}>{left && <BarButton {...left} />}</View>
