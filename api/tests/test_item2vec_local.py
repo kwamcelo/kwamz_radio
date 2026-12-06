@@ -28,6 +28,7 @@ from kwamz_api.generators.item2vec import (
     close_searches,
     neighbours_from,
 )
+from kwamz_api.generators.labels import ArtistTags, LabelFilter
 from kwamz_api.generators.methods import (
     NoFill,
     RadioMethod,
@@ -125,6 +126,7 @@ class World:
         pool: ConnectionPool,
         fill: RadioGenerator | None = None,
         search: AppleSearch | None = None,
+        labels: LabelFilter | None = None,
         **settings: Any,
     ) -> Item2VecGenerator:
         folder = write_index(
@@ -136,7 +138,11 @@ class World:
             index, search=search, search_neighbours=config.apple_search_neighbours
         )
         return Item2VecGenerator(
-            GeneratorDeps(pool=pool, catalog=None), config, fill=fill, neighbours=self.neighbours
+            GeneratorDeps(pool=pool, catalog=None),
+            config,
+            fill=fill,
+            neighbours=self.neighbours,
+            labels=labels,
         )
 
     def app_song(self, title: str, artist: str, **columns: Any) -> Song:
@@ -834,3 +840,64 @@ def test_apple_search_is_on_when_apple_music_is_set_up(world: World, pool: Conne
     assert isinstance(off, LocalNeighbours) and off.search is None
     assert (world.tmp_path / "apple-search-ca.sqlite").exists()
     close_searches()
+
+
+def test_candidates_carry_their_artist_mbid_for_the_label_filter(
+    world: World, pool: ConnectionPool, db: psycopg.Connection
+) -> None:
+    centre = direction(world.rng)
+    artist = str(uuid.uuid4())
+    world.cluster("Near", centre, 3, artist_mbid=artist)
+    world.generator(pool)
+
+    found = world.neighbours.nearest(db, np.asarray(centre, np.float32), frozenset(), 3)
+
+    assert [c.artist_mbid for c in found] == [artist] * 3
+
+
+def test_the_label_filter_runs_before_apple_search_and_never_tops_up(
+    world: World,
+    pool: ConnectionPool,
+    db: psycopg.Connection,
+    searching: Callable[[FakeApple], AppleSearch],
+) -> None:
+    seed_artist, fits, other = (str(uuid.uuid4()) for _ in range(3))
+    a = direction(world.rng)
+    world.cluster("Fits", a, 5, noise=0.3, artist_mbid=fits)
+    world.cluster("Other", a, 5, noise=0.3, artist_mbid=other)
+    # Closer than any playable song, but without an Apple ID: Apple search territory.
+    hidden_fits = world.cluster(
+        "HiddenFits", a, 3, apple_id=None, duration_ms=200_000, artist_mbid=fits
+    )
+    hidden_other = world.cluster(
+        "HiddenOther", a, 3, apple_id=None, duration_ms=200_000, artist_mbid=other
+    )
+    seed_row = world.item("Seed", "Seed Artist", a, artist_mbid=seed_artist)
+    seed = world.app_song(
+        "Seed", "Seed Artist", apple_id=world.items[seed_row]["apple_id"], artist_mbid=seed_artist
+    )
+    fake = FakeApple(
+        {
+            term(world, r): [on_apple(world, r, f"found-{world.tag}-{r}")]
+            for r in [*hidden_fits, *hidden_other]
+        }
+    )
+    tags = ArtistTags(
+        {seed_artist: {"reggaeton": 1}, fits: {"reggaeton": 2}, other: {"afrobeats": 1}}, {}
+    )
+    gen = world.generator(
+        pool,
+        search=searching(fake),
+        labels=LabelFilter(tags, 0.15),
+        candidates=50,
+        widen_to=50,
+        apple_search_neighbours=40,
+    )
+
+    result = gen.generate(uuid.uuid4(), seed)
+
+    assert result.model_version.endswith("+labels")
+    assert sorted(fake.asked) == sorted(term(world, r) for r in hidden_fits)
+    titles = [s.title for s in stored(db, result.tracks)]
+    assert len(titles) == 8  # 5 + 3 found on Apple; short, and not topped up
+    assert all(t.startswith(("Fits ", "HiddenFits ")) for t in titles)

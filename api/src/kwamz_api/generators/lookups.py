@@ -8,6 +8,10 @@ from kwamz_core.songs import Song
 
 # Apple adds "Music" to every song's genres; it says nothing about the song.
 GENERIC_GENRES = frozenset({"music"})
+# MusicBrainz genre tags so broad that sharing one says little about the sound (the label
+# filter ignores them; narrower tags like "southern hip hop" still count, as themselves
+# and, at half weight, as their parent genre).
+GENERIC_TAGS = frozenset({"hip hop", "pop", "electronic", "rock", "dance"})
 
 
 def parse_uuid(value: str | None) -> UUID | None:

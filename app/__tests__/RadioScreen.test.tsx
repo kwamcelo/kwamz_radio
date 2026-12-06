@@ -1,5 +1,8 @@
 import { act, fireEvent, screen, waitFor } from "@testing-library/react-native";
 
+import { Linking } from "react-native";
+
+import { LICENCE_URL, MUSICBRAINZ_CREDIT } from "../src/components/MusicBrainzCredit";
 import { PlayerUnavailable } from "../src/player/types";
 import { RadioScreen } from "../src/screens/RadioScreen";
 import { FakePlayer, fakeApi, json, radio, renderScreen } from "../test-utils";
@@ -17,6 +20,23 @@ test("shows all 20 tracks of the radio", async () => {
   expect(await screen.findByText(`Radio from ${r.seed_song.title}`)).toBeTruthy();
   for (const track of r.tracks) expect(screen.getByTestId(`track-${track.position}`)).toBeTruthy();
   expect(screen.getByText(/20 songs/)).toBeTruthy();
+});
+
+test("a radio filtered by MusicBrainz genre tags credits MusicBrainz", async () => {
+  const open = jest.spyOn(Linking, "openURL").mockResolvedValue(undefined);
+  await setup({ ...radio(), model_version: "item2vec-2026-12-02+hw2+labels" });
+
+  await screen.findByTestId("credit");
+  expect(screen.getByTestId("credit")).toHaveTextContent(MUSICBRAINZ_CREDIT);
+  await fireEvent.press(screen.getByTestId("credit-licence"));
+  expect(open).toHaveBeenCalledWith(LICENCE_URL);
+  open.mockRestore();
+});
+
+test("other radios show no credit", async () => {
+  await setup();
+  await screen.findByTestId("keep-going");
+  expect(screen.queryByTestId("credit")).toBeNull();
 });
 
 test("play loads the whole radio from the top and plays it", async () => {

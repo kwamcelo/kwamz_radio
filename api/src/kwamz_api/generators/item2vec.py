@@ -17,6 +17,10 @@
    they come from every song the model knows, and only the picks get a `songs` row; the
    nearest songs it has no Apple ID for are searched on Apple Music by artist + title
    (`apple_search`, at most ITEM2VEC_APPLE_SEARCH_BUDGET_S per radio).
+   With the label filter on (ITEM2VEC_LABELS, or the `baseline_labels` radio method),
+   candidates whose artist's MusicBrainz genre tags don't fit the seed artist's are
+   dropped first, before Apple search too (`labels`). When it filters, model_version
+   ends in "+labels" and a short radio is not topped up.
 3. Re-ranking: seed similarity + the user's like/ban affinity for the artist + a small
    discovery bonus for less-played songs that still fit, then picked greedily so no
    artist appears twice within `artist_spacing` slots.
@@ -48,8 +52,10 @@ from kwamz_api.generators.apple_search import (
     wait_for,
 )
 from kwamz_api.generators.dummy import DummyGenerator, title_key
+from kwamz_api.generators.labels import LabelFilter, load_tags
 from kwamz_api.generators.neighbours import (
     NO_MODEL,
+    ArtistFilter,
     Candidate,
     Fallbacks,
     LocalNeighbours,
@@ -119,6 +125,14 @@ class Item2VecSettings(BaseSettings):
     # this many, and is dropped if its cosine to the seed artist's songs is below this.
     personal_group: int = Field(default=25, ge=MIN_GROUP)
     personal_min_artist_similarity: float = 0.5
+
+    # Label filter (MusicBrainz artist genre tags, see kwamz_api.generators.labels): off
+    # for normal radios unless `labels`; the `baseline_labels` radio method always has it.
+    # `labels_path`: artist_tags.parquet from `python -m kwamz_pipeline.musicbrainz tags`.
+    labels: bool = False
+    labels_path: Path | None = None
+    labels_min_votes: int = Field(default=1, ge=1)
+    labels_min_similarity: float = 0.15
 
 
 def artist_key(artist: str) -> str:
@@ -231,6 +245,19 @@ def close_searches() -> None:
         _searches.clear()
 
 
+def labels_from(settings: Item2VecSettings) -> LabelFilter:
+    """Without the tag file (unset or missing), nothing is filtered."""
+    path = settings.labels_path
+    tags = None
+    if path is None:
+        log.warning("label filter on without ITEM2VEC_LABELS_PATH: nothing is filtered")
+    elif not path.is_file():
+        log.warning("label filter: %s not found, nothing is filtered", path)
+    else:
+        tags = load_tags(path.resolve(), settings.labels_min_votes)
+    return LabelFilter(tags, settings.labels_min_similarity)
+
+
 def neighbours_from(
     settings: Item2VecSettings,
     catalog: Catalog | SongSearch | None = None,
@@ -265,9 +292,11 @@ class Item2VecGenerator:
         settings: Item2VecSettings | None = None,
         fill: RadioGenerator | None = None,
         neighbours: Neighbours | None = None,
+        labels: LabelFilter | None = None,
     ) -> None:
         self._pool: ConnectionPool = deps.pool
         self._settings = settings or Item2VecSettings()
+        self._labels = labels or (labels_from(self._settings) if self._settings.labels else None)
         # Charts are what everyone plays: never the way to fill a discovery radio.
         self._fill = fill or DummyGenerator(deps, charts=False)
         self._neighbours = neighbours or neighbours_from(self._settings, deps.catalog)
@@ -313,21 +342,31 @@ class Item2VecGenerator:
             if found is not None:
                 strategy, vector = found
                 query = FoundSeed(strategy, vector)
+                keep = self._label_filter(conn, seed)
+                if keep is not None:
+                    version = self.version = f"{version}+labels"
                 affinity = self._affinity(conn, user_id)
-                candidates = self._neighbours.nearest(conn, vector, exclude, s.candidates)
+                candidates = _kept(
+                    keep, self._neighbours.nearest(conn, vector, exclude, s.candidates)
+                )
                 # Once per radio: the widened pass below reuses what Apple search found.
                 budget = wait_for(s.apple_search_budget_s)
-                found = self._neighbours.searched(conn, vector, exclude, candidates, n, budget)
+                found = self._neighbours.searched(
+                    conn, vector, exclude, candidates, n, budget, keep
+                )
                 ranked = rerank(seed, [*candidates, *found], affinity, s, n)
                 if len(ranked) < n and s.widen_to > s.candidates:
                     # Too few close songs left (bans, a strict method): look further down.
-                    candidates = self._neighbours.nearest(conn, vector, exclude, s.widen_to)
+                    candidates = _kept(
+                        keep, self._neighbours.nearest(conn, vector, exclude, s.widen_to)
+                    )
                     ranked = rerank(seed, [*candidates, *found], affinity, s, n)
                 by_id = {c.id: c for c in [*candidates, *found]}
                 picked = self._neighbours.store(conn, [by_id[i] for i in ranked])
                 picked = _unique(picked, exclude)
         tracks = [c.id for c in picked]
-        if len(tracks) < n:
+        # A radio the label filter made short stays short: the fill isn't filtered.
+        if len(tracks) < n and "+labels" not in version:
             tracks = self._fill_up(user_id, seed, n, exclude, picked)
         # Nothing in item2vec space to go on: the radio is the dummy's, which starts from
         # the seed's artist.
@@ -335,6 +374,18 @@ class Item2VecGenerator:
             tracks=tracks, seed_strategy=strategy or "fallback_artist", model_version=version
         )
         return result, query
+
+    def _label_filter(self, conn: psycopg.Connection, seed: Song) -> ArtistFilter | None:
+        """Whether a candidate's artist fits the seed's labels; None when nothing is
+        filtered (labels off, no tag file, the seed artist has no tags)."""
+        if self._labels is None:
+            return None
+        outcome, seed_tags = self._labels.seed_tags(conn, seed)
+        if seed_tags is None:
+            log.info("label filter: %s for %r, nothing filtered", outcome, seed.artist)
+            return None
+        labels = self._labels
+        return lambda artist_mbid: labels.keeps(seed_tags, artist_mbid)
 
     def _fill_up(
         self,
@@ -387,6 +438,10 @@ class Item2VecGenerator:
             a: (positive.get(a, 0) - bans.get(a, 0)) / (positive.get(a, 0) + bans.get(a, 0) + 1)
             for a in positive.keys() | bans.keys()
         }
+
+
+def _kept(keep: ArtistFilter | None, candidates: list[Candidate]) -> list[Candidate]:
+    return candidates if keep is None else [c for c in candidates if keep(c.artist_mbid)]
 
 
 def _unique(picked: Sequence[Candidate], exclude: frozenset[SongId]) -> list[Candidate]:

@@ -104,9 +104,11 @@ def unescape(column: pa.ChunkedArray | pa.Array) -> pa.Array:
     return pa.array(values, pa.string())
 
 
-def read_table(path: Path, table: str, keep: list[str]) -> pa.Table:
+def read_table(
+    path: Path, table: str, keep: list[str], columns: dict[str, list[str]] = COLUMNS
+) -> pa.Table:
     """One dump table, only the `keep` columns, everything read as text."""
-    names = COLUMNS[table]
+    names = columns[table]
     with path.open("rb") as f:
         first = f.readline().rstrip(b"\n")
     if first and first.count(b"\t") + 1 != len(names):

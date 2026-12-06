@@ -328,8 +328,8 @@ def test_a_generator_off_the_local_index_is_not_measured() -> None:
 
 
 def test_the_check_methods_and_their_finders() -> None:
-    assert list(METHODS) == ["baseline", "stand_in", "stand_in_personal"]
-    baseline, plain, mine = METHODS.values()
+    assert list(METHODS)[:3] == ["baseline", "stand_in", "stand_in_personal"]
+    baseline, plain, mine = list(METHODS.values())[:3]
     assert baseline.stand_in is None and baseline.available() is True
     assert plain.stand_in == stand_in.FINDERS and plain.available is has_local_index
     assert mine.stand_in == stand_in_personal.FINDERS and mine.available is has_personal

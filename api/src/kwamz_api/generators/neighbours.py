@@ -17,7 +17,7 @@ Nothing here ranks by popularity: fallbacks average over artists or genres as a 
 
 import math
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
 from typing import Protocol
 from uuid import UUID
@@ -46,6 +46,9 @@ from kwamz_core.song_index import Rows, SongIndex, Vector
 from kwamz_core.songs import AppleSong, Song, SongId
 
 NO_MODEL = "item2vec-none"
+
+# Whether a song by this artist MBID (None: unknown) may join the radio (label filter).
+type ArtistFilter = Callable[[str | None], bool]
 # pgvector caps hnsw.ef_search at 1000.
 MAX_EF_SEARCH = 1000
 
@@ -60,6 +63,7 @@ class Candidate:
     row: int | None = None  # local index row, None for database candidates
     apple_id: str | None = None  # local candidates: the Apple song it plays as
     apple: AppleSong | None = None  # found by Apple search: the index has no Apple ID
+    artist_mbid: str | None = None  # first credited artist, when known (label filter)
 
 
 class Neighbours(Protocol):
@@ -85,9 +89,11 @@ class Neighbours(Protocol):
         candidates: Sequence[Candidate],
         n: int,
         budget_s: float,
+        keep: ArtistFilter | None = None,
     ) -> list[Candidate]:
         """More candidates, found by searching Apple for close songs it has no Apple ID
-        for, waiting at most `budget_s`. Asked once per radio."""
+        for, waiting at most `budget_s`; with `keep`, only songs by artists it keeps are
+        looked up. Asked once per radio."""
         ...
 
     def store(self, conn: psycopg.Connection, picked: Sequence[Candidate]) -> list[Candidate]:
@@ -198,7 +204,8 @@ class PgNeighbours:
         )
         text = to_pgvector(vector)
         rows = conn.execute(
-            "select id, title, artist, 1 - (embedding <=> %s::vector), listen_count"
+            "select id, title, artist, 1 - (embedding <=> %s::vector), listen_count,"
+            " artist_mbid::text"
             " from songs"
             " where embedding is not null"
             "   and (apple_id is not null or youtube_video_id is not null)"
@@ -207,7 +214,7 @@ class PgNeighbours:
             " limit %s",
             (text, list(exclude), text, k),
         ).fetchall()
-        return [Candidate(r[0], r[1], r[2], float(r[3]), r[4]) for r in rows]
+        return [Candidate(r[0], r[1], r[2], float(r[3]), r[4], artist_mbid=r[5]) for r in rows]
 
     def searched(
         self,
@@ -217,6 +224,7 @@ class PgNeighbours:
         candidates: Sequence[Candidate],
         n: int,
         budget_s: float,
+        keep: ArtistFilter | None = None,
     ) -> list[Candidate]:
         return []
 
@@ -315,6 +323,7 @@ class LocalNeighbours:
                     listen_count=item.listens,
                     row=row,
                     apple_id=item.apple_id,
+                    artist_mbid=item.artist_mbid,
                 )
             )
         return candidates
@@ -327,6 +336,7 @@ class LocalNeighbours:
         candidates: Sequence[Candidate],
         n: int,
         budget_s: float,
+        keep: ArtistFilter | None = None,
     ) -> list[Candidate]:
         """Songs without an Apple ID in the index that are closer than the candidate at
         2 x n (the weakest when there are fewer) and that Apple search finds. None to
@@ -346,6 +356,11 @@ class LocalNeighbours:
         if not found:
             return []
         items = self.index.items([row for row, _ in found])
+        if keep is not None:
+            kept = [(f, i) for f, i in zip(found, items, strict=True) if keep(i.artist_mbid)]
+            found, items = [f for f, _ in kept], [i for _, i in kept]
+        if not found:
+            return []
         queries = [SearchQuery(i.artist or "", i.title or "", i.duration_ms) for i in items]
         answers = self.search.find(queries, budget_s)
         seen = excluded_apple_ids | {c.apple_id for c in candidates if c.apple_id}
@@ -364,6 +379,7 @@ class LocalNeighbours:
                     row=row,
                     apple_id=song.apple_id,
                     apple=song,
+                    artist_mbid=item.artist_mbid,
                 )
             )
         return extra

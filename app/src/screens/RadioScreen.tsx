@@ -12,6 +12,7 @@ import {
 import type { Radio, Song } from "../api/client";
 import { describeError, useApi } from "../api/context";
 import { LibraryWarning } from "../components/LibraryWarning";
+import { MusicBrainzCredit, usesLabels } from "../components/MusicBrainzCredit";
 import { Screen } from "../components/Screen";
 import { SongRow } from "../components/SongRow";
 import { TrackActions } from "../components/TrackActions";
@@ -289,6 +290,7 @@ export function RadioScreen({ radioId, onBack, onOpenRadio }: Props) {
         keyExtractor={(row) => `${row.radio.id}-${row.track.position}`}
         initialNumToRender={rows.length}
         ListFooterComponent={
+          <>
           <Pressable
             testID="keep-going"
             accessibilityRole="button"
@@ -300,6 +302,8 @@ export function RadioScreen({ radioId, onBack, onOpenRadio }: Props) {
           >
             {continuing ? <ActivityIndicator /> : <Text style={styles.keepGoingText}>Keep going</Text>}
           </Pressable>
+          {radios.some((r) => usesLabels(r.model_version)) && <MusicBrainzCredit />}
+          </>
         }
         renderItem={({ item: { track: item }, index }) => {
           const { liked, banned } = feedback.flags(item.song);
