@@ -10,7 +10,8 @@ A radio waits at most its budget for answers (radio checks wait longer: `longer_
 Lookups still running then finish in the background and are cached, so the next radio
 near these songs gets them. Answers are kept in SQLite next to the index's ISRC cache:
 matches for good, misses (no match, ambiguous) for 30 days, errors not at all. After
-Apple says "too many requests" (429), nothing new is asked for `PAUSE_S`.
+Apple says "too many requests" (429), nothing new is asked for `PAUSE_S`, here or by
+the release lookups (`apple_release`) sharing the catalog's `ApplePause`.
 """
 
 import logging
@@ -151,6 +152,33 @@ class _Paused(Exception):
     """Apple asked us to slow down: this lookup was not sent."""
 
 
+class ApplePause:
+    """After a 429 from Apple, nothing new is asked for `pause_s`. One per catalog,
+    shared by every kind of radio-time lookup (search, releases)."""
+
+    def __init__(self, pause_s: float = PAUSE_S, clock: Callable[[], float] = time.monotonic):
+        self.pause_s = pause_s
+        self._clock = clock
+        self._until = 0.0
+
+    @property
+    def active(self) -> bool:
+        return self._clock() < self._until
+
+    def start(self, what: str) -> None:
+        log.warning("%s: rate-limited by Apple, pausing %.0f s", what, self.pause_s)
+        self._until = self._clock() + self.pause_s
+
+
+def submit[T](pool: ThreadPoolExecutor, fn: Callable[..., T], *args: object) -> Future[T] | None:
+    """`pool.submit`, or None once the pool is shut down (the API is stopping): the
+    radio goes without the lookup instead of failing."""
+    try:
+        return pool.submit(fn, *args)
+    except RuntimeError:
+        return None
+
+
 class AppleSearch:
     """Looks songs up on Apple Music in a thread pool, within a time budget."""
 
@@ -163,13 +191,13 @@ class AppleSearch:
         max_pending: int = MAX_PENDING,
         pause_s: float = PAUSE_S,
         clock: Callable[[], float] = time.monotonic,
+        pause: ApplePause | None = None,
     ) -> None:
+        """`pause`: shared with other lookups on this catalog; without one, its own."""
         self._catalog = catalog
         self._cache = cache
         self._max_pending = max_pending
-        self._pause_s = pause_s
-        self._clock = clock
-        self._paused_until = 0.0
+        self.pause = pause or ApplePause(pause_s, clock)
         self._pool = ThreadPoolExecutor(max_workers=workers, thread_name_prefix="apple-search")
         self._pending: dict[str, Future[AppleSong | None]] = {}
         self._lock = threading.Lock()
@@ -189,10 +217,15 @@ class AppleSearch:
             new = False
             with self._lock:
                 future = self._pending.get(q.key)
-                if future is None and not self._paused() and len(self._pending) < self._max_pending:
-                    future = self._pool.submit(self._lookup, q)
-                    self._pending[q.key] = future
-                    new = True
+                if (
+                    future is None
+                    and not self.pause.active
+                    and len(self._pending) < self._max_pending
+                ):
+                    future = submit(self._pool, self._lookup, q)
+                    if future is not None:
+                        self._pending[q.key] = future
+                        new = True
             if future is None:
                 skipped += 1
                 continue
@@ -216,9 +249,6 @@ class AppleSearch:
         )  # fmt: skip
         return answers
 
-    def _paused(self) -> bool:
-        return self._clock() < self._paused_until
-
     def _lookup(self, q: SearchQuery) -> AppleSong | None:
         """Not cached when it fails: asked again next time."""
         song = self._search(q.artist, q)
@@ -229,14 +259,13 @@ class AppleSearch:
         return song
 
     def _search(self, artist: str, q: SearchQuery) -> AppleSong | None:
-        if self._paused():
+        if self.pause.active:
             raise _Paused
         try:
             found = self._catalog.search_songs(f"{artist} {q.title}", limit=SEARCH_LIMIT)
         except AppleMusicUnavailable as exc:
             if exc.status == TOO_MANY_REQUESTS:
-                log.warning("apple search: rate-limited, pausing %.0f s", self._pause_s)
-                self._paused_until = self._clock() + self._pause_s
+                self.pause.start("apple search")
             raise
         except Exception:
             log.warning("apple search failed for %r", q, exc_info=True)

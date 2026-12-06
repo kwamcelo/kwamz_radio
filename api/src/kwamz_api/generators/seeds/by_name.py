@@ -10,7 +10,7 @@ the seed's title and artist (`SongIndex.rows_named`):
 
 from kwamz_api.generators.seeds import FoundSeed, SeedContext, finds_seed_itself
 from kwamz_core.song_index import IndexItem, credited_names
-from kwamz_core.songs import Song
+from kwamz_core.songs import AppleSong, Song
 
 LENGTH_TOLERANCE_MS = 10_000
 
@@ -23,12 +23,12 @@ def in_index(ctx: SeedContext) -> FoundSeed | None:
     return FoundSeed("direct", ctx.index.vector(best.row))
 
 
-def copies(seed: Song, items: list[IndexItem]) -> list[IndexItem]:
+def copies(seed: Song | AppleSong, items: list[IndexItem]) -> list[IndexItem]:
     """The songs named like the seed that are about its length (step 1)."""
     return [i for i in items if _length_fits(seed.duration_ms, i.duration_ms)]
 
 
-def best_copy(seed: Song, items: list[IndexItem]) -> IndexItem | None:
+def best_copy(seed: Song | AppleSong, items: list[IndexItem]) -> IndexItem | None:
     near = copies(seed, items)
     if not near:
         return None
