@@ -113,7 +113,15 @@ class AppleStub:
 def no_local_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Settings come from each test, not from the developer's .env or environment."""
     monkeypatch.chdir(tmp_path)
-    for name in ("LABELS", "LABELS_PATH", "INDEX_DIR", "PERSONAL_DIR", "PERSONAL_OWNER"):
+    for name in (
+        "LABELS",
+        "LABELS_PATH",
+        "INDEX_DIR",
+        "PERSONAL_DIR",
+        "PERSONAL_OWNER",
+        "REPLAYS",
+        "REPLAYS_WEIGHT",
+    ):
         monkeypatch.delenv(f"ITEM2VEC_{name}", raising=False)
 
 

@@ -184,9 +184,14 @@ def has_current_listeners(folder: Path) -> bool:
 _CREDIT_SPLIT = re.compile(r"\s*(?:[&,;]|\s[x×]\s|\b(?:feat\.?|ft\.?|featuring|with)\s)\s*", re.I)
 
 
+def credit_parts(artist: str | None) -> list[str]:
+    """The names in a credit as written: "Odeal feat. WSTRN" -> ["Odeal", "WSTRN"]."""
+    return [p for part in _CREDIT_SPLIT.split(artist or "") if (p := part.strip())]
+
+
 def credited_names(artist: str | None) -> frozenset[str]:
     """The normalised artist names in a credit: "Odeal & WSTRN" -> {"odeal", "wstrn"}."""
-    return frozenset(n for part in _CREDIT_SPLIT.split(artist or "") if (n := normalize(part)))
+    return frozenset(n for part in credit_parts(artist) if (n := normalize(part)))
 
 
 def _same_artists(a: frozenset[str], b: frozenset[str]) -> bool:
