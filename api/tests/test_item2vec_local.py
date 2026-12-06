@@ -375,6 +375,7 @@ def test_genre_fallback_averages_the_genre_not_its_hits(
     assert sum(t.startswith("Niche ") for t in titles) >= 15
 
 
+@pytest.mark.usefixtures("no_local_config")
 def test_index_is_loaded_from_settings(world: World, pool: ConnectionPool) -> None:
     world.cluster("Near", direction(world.rng), 3)
     world.generator(pool)  # writes the folder
@@ -831,6 +832,7 @@ def test_a_found_song_whose_mbid_row_cant_take_the_apple_id_plays_as_the_row_tha
     assert mbid_only.id not in tracks
 
 
+@pytest.mark.usefixtures("no_local_config")
 def test_apple_search_is_on_when_apple_music_is_set_up(world: World, pool: ConnectionPool) -> None:
     world.cluster("Near", direction(world.rng), 3)
     world.generator(pool)  # writes the folder

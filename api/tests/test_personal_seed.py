@@ -258,6 +258,7 @@ def test_a_forced_personal_stand_in_never_uses_the_seed_it_knows(
     assert someone_else.strategy != "fallback_personal"
 
 
+@pytest.mark.usefixtures("no_local_config")
 def test_personal_playlists_load_from_settings(tmp_path: Path, world: World) -> None:
     world.cluster("Near", direction(world.rng), 3)
     index = write_index(tmp_path / "index", world.items, world.vectors, version="i2v-s")
@@ -279,6 +280,7 @@ def test_the_group_size_must_allow_a_stand_in() -> None:
         Item2VecSettings(personal_group=2)
 
 
+@pytest.mark.usefixtures("no_local_config")
 def test_settings_that_cannot_work_say_so(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     folder = PersonalPlaylists.from_playlists([["1", "2"]]).save(tmp_path / "p").parent
     with caplog.at_level(logging.WARNING):

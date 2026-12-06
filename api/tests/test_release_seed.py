@@ -292,6 +292,7 @@ def test_no_release_is_remembered_for_a_while(tmp_path: Path) -> None:
     assert cache.get("found") is not None
 
 
+@pytest.mark.usefixtures("no_local_config")
 def test_releases_are_on_when_apple_music_is_set_up(world: World, pool: ConnectionPool) -> None:
     world.cluster("Near", direction(world.rng), 3)
     folder = write_index(world.tmp_path / "index", world.items, world.vectors)

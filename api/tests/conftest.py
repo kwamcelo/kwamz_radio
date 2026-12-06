@@ -2,6 +2,7 @@ import time
 import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
@@ -106,6 +107,14 @@ class AppleStub:
         if request.url.path.endswith("/charts"):
             return httpx.Response(self.status_code, json={"results": {}})
         return httpx.Response(self.status_code, json={"data": []})
+
+
+@pytest.fixture
+def no_local_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """Settings come from each test, not from the developer's .env or environment."""
+    monkeypatch.chdir(tmp_path)
+    for name in ("LABELS", "LABELS_PATH", "INDEX_DIR", "PERSONAL_DIR", "PERSONAL_OWNER"):
+        monkeypatch.delenv(f"ITEM2VEC_{name}", raising=False)
 
 
 @pytest.fixture
