@@ -34,9 +34,31 @@ export interface paths {
         /**
          * Create Radio Check
          * @description One blind radio per method from this seed. Radios that can't find enough songs
-         *     come back short (`short_by`), never topped up.
+         *     come back short (`short_by`), never topped up. With `tester_id`, a tester's check.
          */
         post: operations["create_radio_check"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/dev/radio-checks/testers": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Add Tester
+         * @description A tester accepted the consent text: their name is saved with it, only in the
+         *     consent file, and they get a random ID for their checks. Refused (409) when tester
+         *     checks can't be made here, before anything is saved.
+         */
+        post: operations["add_tester"];
         delete?: never;
         options?: never;
         head?: never;
@@ -310,6 +332,11 @@ export interface components {
              * @default 20
              */
             songs_per_radio: number;
+            /**
+             * Tester Id
+             * @description A tester's check (from POST /dev/radio-checks/testers): always the same two methods, 10 songs each, made without the owner's playlists, likes or bans; songs_per_radio is ignored.
+             */
+            tester_id?: string | null;
         };
         /** EventBatchResult */
         EventBatchResult: {
@@ -532,6 +559,30 @@ export interface components {
         };
         /** Format: uuid */
         SongId: string;
+        /** Tester */
+        Tester: {
+            /**
+             * Id
+             * Format: uuid
+             * @description The tester's random ID; their checks carry it, not the name.
+             */
+            id: string;
+        };
+        /**
+         * TesterConsent
+         * @description A tester accepted the consent text. The name is kept only in the consent file.
+         */
+        TesterConsent: {
+            /**
+             * Consent Text
+             * @description The text the tester accepted; its SHA-256 is saved with the consent.
+             */
+            consent_text: string;
+            /** First Name */
+            first_name: string;
+            /** Last Name */
+            last_name: string;
+        };
         /** ValidationError */
         ValidationError: {
             /** Context */
@@ -637,6 +688,39 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["RadioCheck"];
+                };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    add_tester: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TesterConsent"];
+            };
+        };
+        responses: {
+            /** @description Successful Response */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Tester"];
                 };
             };
             /** @description Validation Error */

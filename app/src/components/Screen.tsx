@@ -4,7 +4,7 @@ import { SafeAreaView } from "react-native-safe-area-context";
 
 import { useMiniPlayerShown } from "./MiniPlayer";
 
-type Action = { label: string; onPress: () => void; testID?: string };
+type Action = { label: string; onPress: () => void; testID?: string; disabled?: boolean };
 
 type Props = {
   title?: string;
@@ -40,14 +40,16 @@ export function Screen({ title, left, right, children }: Props) {
   );
 }
 
-function BarButton({ label, onPress, testID }: Action) {
+function BarButton({ label, onPress, testID, disabled = false }: Action) {
   return (
     <Pressable
       testID={testID}
       accessibilityRole="button"
+      accessibilityState={{ disabled }}
+      disabled={disabled}
       onPress={onPress}
       hitSlop={12}
-      style={({ pressed }) => pressed && styles.pressed}
+      style={({ pressed }) => [pressed && styles.pressed, disabled && styles.disabled]}
     >
       <Text style={styles.action}>{label}</Text>
     </Pressable>
@@ -67,4 +69,5 @@ const styles = StyleSheet.create({
   title: { flex: 2, textAlign: "center", fontSize: 17, fontWeight: "600" },
   action: { color: "#5b2bd6", fontSize: 16 },
   pressed: { opacity: 0.5 },
+  disabled: { opacity: 0.4 },
 });

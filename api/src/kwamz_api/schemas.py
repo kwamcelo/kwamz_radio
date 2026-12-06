@@ -4,7 +4,7 @@ from datetime import datetime
 from typing import Annotated, Any, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, StringConstraints
 
 from kwamz_core.radio import SeedStrategy
 from kwamz_core.songs import Song, SongId
@@ -118,6 +118,27 @@ class Import(BaseModel):
 class CreateRadioCheck(BaseModel):
     seed_song_id: SongId
     songs_per_radio: Annotated[int, Field(ge=1, le=20)] = 20
+    tester_id: UUID | None = Field(
+        default=None,
+        description="A tester's check (from POST /dev/radio-checks/testers): always the "
+        "same two methods, 10 songs each, made without the owner's playlists, likes or "
+        "bans; songs_per_radio is ignored.",
+    )
+
+
+class TesterConsent(BaseModel):
+    """A tester accepted the consent text. The name is kept only in the consent file."""
+
+    first_name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    last_name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+    consent_text: str = Field(
+        min_length=1,
+        description="The text the tester accepted; its SHA-256 is saved with the consent.",
+    )
+
+
+class Tester(BaseModel):
+    id: UUID = Field(description="The tester's random ID; their checks carry it, not the name.")
 
 
 class CheckRadio(BaseModel):

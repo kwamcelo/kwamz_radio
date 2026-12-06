@@ -12,8 +12,15 @@ doesn't know the seed), and a null `seed_strategy` when it found no stand-in at 
 Like the method, these stay in the file and never reach the app. Forced radios are made
 first, so they see the seed as the app gave it. Methods that can't be built here
 (`available`) or don't apply to this user (`for_user`) are left out.
+
+Testers (other people scoring on the owner's phone) first consent and give their name.
+The name goes only into `consent.jsonl` in the same folder, under a random tester ID;
+their checks carry that ID, never the name. A tester check is always `baseline` and
+`baseline_labels`, 10 songs each, made as the tester rather than the owner: no owner's
+playlists (they're the owner's only), likes or bans.
 """
 
+import hashlib
 import json
 import os
 import random
@@ -33,8 +40,12 @@ from kwamz_api.generators.seeds import StandIn
 from kwamz_core.radio import GeneratorDeps, RadioGenerator
 from kwamz_core.songs import Song, SongId, get_songs
 
-# The owner's own checks. Other testers (slice 4) get a random id each.
+# The owner's own checks. Other testers get a random id each.
 OWNER = "owner"
+# What a tester check compares, and how many new songs each radio has.
+TESTER_METHODS = ("baseline", "baseline_labels")
+TESTER_SONGS_PER_RADIO = 10
+CONSENT_FILE = "consent.jsonl"
 # Every method waits this long for Apple search (normal radios: a few seconds), so
 # answers arriving late don't favour the methods that happen to run later.
 CHECK_SEARCH_WAIT_S = 15.0
@@ -46,6 +57,14 @@ class CheckNotFound(LookupError):
 
 class NotInCheck(LookupError):
     """The song isn't in any of the check's radios."""
+
+
+class TesterNotFound(LookupError):
+    """No consent on file for this tester ID."""
+
+
+class TesterChecksUnavailable(RuntimeError):
+    """A tester check's methods can't all be built here (e.g. no tag file)."""
 
 
 @dataclass(frozen=True)
@@ -97,7 +116,68 @@ class RadioChecks:
         songs_per_radio: int,
         exclude: frozenset[SongId],
     ) -> Check:
+        """The owner's check: every method that can be built here and applies to them."""
         names = [n for n, m in self._methods.items() if m.for_user(user_id)]
+        return self._create(conn, names, user_id, OWNER, seed, songs_per_radio, exclude)
+
+    @property
+    def testers_ready(self) -> bool:
+        return all(name in self._methods for name in TESTER_METHODS)
+
+    def add_tester(self, first_name: str, last_name: str, consent_text: str) -> UUID:
+        """Saves a tester's consent and name (only here) and returns their new ID."""
+        if not self.testers_ready:
+            raise TesterChecksUnavailable(", ".join(TESTER_METHODS))
+        tester = uuid4()
+        line = {
+            "tester": str(tester),
+            "first_name": first_name,
+            "last_name": last_name,
+            "consented_at": datetime.now(UTC).isoformat(),
+            "consent_sha256": hashlib.sha256(consent_text.encode()).hexdigest(),
+        }
+        with self._lock:
+            self._folder.mkdir(parents=True, exist_ok=True)
+            with (self._folder / CONSENT_FILE).open("a") as f:
+                f.write(json.dumps(line) + "\n")
+        return tester
+
+    def create_for_tester(self, conn: psycopg.Connection, tester: UUID, seed: Song) -> Check:
+        """A tester's check, made as the tester: nothing of the owner's (playlists,
+        likes, bans) shapes it, though it runs under the owner's login."""
+        if not self.testers_ready:
+            raise TesterChecksUnavailable(", ".join(TESTER_METHODS))
+        if not self._has_consent(tester):
+            raise TesterNotFound(str(tester))
+        return self._create(
+            conn,
+            list(TESTER_METHODS),
+            tester,
+            str(tester),
+            seed,
+            TESTER_SONGS_PER_RADIO,
+            frozenset(),
+        )
+
+    def _has_consent(self, tester: UUID) -> bool:
+        """Whether this tester's consent is on file; a damaged line is skipped."""
+        try:
+            with self._lock:
+                lines = (self._folder / CONSENT_FILE).read_text().splitlines()
+        except FileNotFoundError:
+            return False
+        return any(_consent_tester(line) == str(tester) for line in lines)
+
+    def _create(
+        self,
+        conn: psycopg.Connection,
+        names: list[str],
+        user_id: UUID,
+        tester: str,
+        seed: Song,
+        songs_per_radio: int,
+        exclude: frozenset[SongId],
+    ) -> Check:
         self._shuffle(names)
         labels = {name: f"Radio {i}" for i, name in enumerate(names, start=1)}
         # Forced stand-ins first: other radios can change the seed's row (a radio links
@@ -112,7 +192,7 @@ class RadioChecks:
         songs = get_songs(conn, ids)
         record = {
             "id": str(uuid4()),
-            "tester": OWNER,
+            "tester": tester,
             "created_at": datetime.now(UTC).isoformat(),
             "seed": _song_record(seed),
             "songs_per_radio": songs_per_radio,
@@ -209,6 +289,15 @@ class RadioChecks:
             ],
             votes={UUID(k): v for k, v in record["votes"].items()},
         )
+
+
+def _consent_tester(line: str) -> str | None:
+    """The tester ID on one consent line; None if the line isn't a consent."""
+    try:
+        consent = json.loads(line)
+    except ValueError:
+        return None
+    return consent.get("tester") if isinstance(consent, dict) else None
 
 
 def _song_record(song: Song) -> dict[str, Any]:
