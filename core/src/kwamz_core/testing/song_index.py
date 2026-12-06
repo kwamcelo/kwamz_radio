@@ -15,9 +15,11 @@ from kwamz_core.song_index import (
     ISRCS_SCHEMA,
     ITEMS_FILE,
     ITEMS_SCHEMA,
+    LISTENERS_FILE,
     META_FILE,
     NAMES_FILE,
     VECTORS_FILE,
+    listener_table,
     name_table,
 )
 
@@ -35,10 +37,12 @@ def write_index(
     isrcs: Sequence[tuple[str, int]] = (),
     version: str = "item2vec-test",
     names: bool = True,
+    listeners: Sequence[int | None] | None = None,
 ) -> Path:
     """`items` need a "key"; other columns default (ITEM_DEFAULTS). Each item's own
     "isrc" is listed in isrcs.parquet too, plus any extra (isrc, row) pairs. `names=False`
-    leaves out names.parquet, like an index built before it existed."""
+    leaves out names.parquet, like an index built before it existed. `listeners`, one
+    count per item (None = unknown), writes listeners.parquet."""
     folder.mkdir(parents=True, exist_ok=True)
     rows = [ITEM_DEFAULTS | item for item in items]
     pq.write_table(pa.Table.from_pylist(rows, schema=ITEMS_SCHEMA), folder / ITEMS_FILE)
@@ -51,6 +55,10 @@ def write_index(
     )
     if names:
         pq.write_table(name_table(r["title"] for r in rows), folder / NAMES_FILE)
+    if listeners is not None:
+        known = np.array([n is not None for n in listeners], dtype=bool)
+        counts = np.array([n or 0 for n in listeners], dtype=np.int32)
+        pq.write_table(listener_table(counts, known, version), folder / LISTENERS_FILE)
     np.save(folder / VECTORS_FILE, np.asarray(vectors, dtype=np.float32))
     (folder / META_FILE).write_text(json.dumps({"version": version, "storefront": "ca"}))
     return folder

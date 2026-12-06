@@ -4,7 +4,14 @@ import numpy as np
 import pyarrow.parquet as pq
 import pytest
 
-from kwamz_core.song_index import NAMES_FILE, SongIndex, credited_names, name_table
+from kwamz_core.song_index import (
+    LISTENERS_FILE,
+    NAMES_FILE,
+    SongIndex,
+    credited_names,
+    listener_table,
+    name_table,
+)
 from kwamz_core.testing.song_index import write_index
 
 
@@ -180,3 +187,50 @@ def test_nearest_unmatched_finds_named_songs_without_an_apple_id(tmp_path: Path)
     rest = index.nearest_unmatched(query, 5, exclude=np.array([2]))
     assert [row for row, _ in rest] == [1, 3]
     assert [row for row, _ in index.nearest(query, 5)] == [0]
+
+
+def test_items_carry_their_distinct_listeners(tmp_path: Path) -> None:
+    items = [{"key": "k0"}, {"key": "k1"}, {"key": "k2"}]
+    folder = write_index(tmp_path / "index", items, [[1, 0]] * 3, listeners=[12, None, 0])
+
+    index = SongIndex.load(folder)
+
+    assert index.has_listeners
+    assert [i.listeners for i in index.items([2, 0, 1])] == [0, 12, None]
+
+
+def test_without_listeners_none_are_known(tmp_path: Path) -> None:
+    index = SongIndex.load(write_index(tmp_path / "index", [{"key": "k0"}], [[1, 0]]))
+
+    assert not index.has_listeners
+    assert index.items([0])[0].listeners is None
+
+
+@pytest.mark.parametrize(
+    ("counts", "version", "metadata", "warning"),
+    [
+        ([5, 6], "item2vec-test", None, "made from 2 items, not 1"),
+        ([5], "item2vec-old", None, "made for model item2vec-old, not item2vec-test"),
+        ([5], "item2vec-test", {b"items": b"many"}, "made from many items, not 1"),
+        ([5], "item2vec-test", {}, "made from unknown items, not 1"),
+    ],
+)
+def test_stale_listeners_are_ignored_with_a_warning(
+    tmp_path: Path,
+    caplog: pytest.LogCaptureFixture,
+    counts: list[int],
+    version: str,
+    metadata: dict[bytes, bytes] | None,
+    warning: str,
+) -> None:
+    folder = write_index(tmp_path / "index", [{"key": "k0"}], [[1, 0]])
+    stale = listener_table(np.array(counts, dtype=np.int32), np.ones(len(counts), bool), version)
+    if metadata is not None:
+        stale = stale.replace_schema_metadata(metadata)
+    pq.write_table(stale, folder / LISTENERS_FILE)
+
+    index = SongIndex.load(folder)
+
+    assert not index.has_listeners
+    assert index.items([0])[0].listeners is None
+    assert f"listeners.parquet was {warning}" in caplog.text

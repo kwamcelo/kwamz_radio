@@ -134,6 +134,7 @@ class NoFill:
 def _all() -> tuple[RadioMethod, ...]:
     from kwamz_api.generators.methods import (
         baseline,
+        baseline_floor10,
         baseline_labels,
         stand_in,
         stand_in_labels,
@@ -148,6 +149,7 @@ def _all() -> tuple[RadioMethod, ...]:
         baseline_labels.METHOD,
         stand_in_labels.METHOD,
         stand_in_personal_labels.METHOD,
+        baseline_floor10.METHOD,
     )
 
 

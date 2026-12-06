@@ -22,6 +22,7 @@ from kwamz_api.generators.item2vec import (
     Item2VecSettings,
     novelty,
     rerank,
+    score,
 )
 from kwamz_api.settings import Settings
 from kwamz_core.embeddings import EMBEDDING_DIM, to_pgvector
@@ -441,8 +442,14 @@ def test_adding_to_apple_music_counts_as_a_stronger_like(
 SEED = Song(id=uuid.uuid4(), title="Seed", artist="Seed Artist")
 
 
-def cand(title: str, artist: str, similarity: float = 0.8, listen_count: int = 100) -> Candidate:
-    return Candidate(uuid.uuid4(), title, artist, similarity, listen_count)
+def cand(
+    title: str,
+    artist: str,
+    similarity: float = 0.8,
+    listen_count: int = 100,
+    listeners: int | None = None,
+) -> Candidate:
+    return Candidate(uuid.uuid4(), title, artist, similarity, listen_count, listeners=listeners)
 
 
 def picked_titles(
@@ -516,6 +523,57 @@ def test_discovery_does_not_rescue_songs_that_do_not_fit() -> None:
     ]
 
 
+def test_trust_floor_keeps_the_bonus_from_songs_too_few_people_played() -> None:
+    floor = Item2VecSettings(discovery_min_listeners=10)
+    hit = cand("Hit", "A", similarity=0.80, listen_count=100_000, listeners=5_000)
+    gem = cand("Gem", "B", similarity=0.78, listen_count=10, listeners=10)
+    fluke = cand("Fluke", "C", similarity=0.78, listen_count=10, listeners=9)
+    unknown = cand("Unknown", "D", similarity=0.77, listen_count=10)
+    # Off (the default): every less-played song that fits gets the bonus.
+    assert picked_titles([hit, gem, fluke, unknown])[-1] == "Hit"
+    # On: only songs with enough listeners; the rest are still picked, on similarity.
+    assert picked_titles([hit, fluke, unknown], floor) == ["Hit", "Fluke", "Unknown"]
+    assert picked_titles([hit, gem], floor) == ["Gem", "Hit"]
+
+
+def test_without_listener_data_the_floor_warns_and_says_so_in_the_version(
+    pool: ConnectionPool, caplog: pytest.LogCaptureFixture
+) -> None:
+    deps = GeneratorDeps(pool=pool, catalog=None)  # database neighbours: no listeners
+    plain = Item2VecGenerator(deps, Item2VecSettings())
+    assert plain.version.endswith("+hw2")
+    assert "no listener counts" not in caplog.text
+
+    floored = Item2VecGenerator(deps, Item2VecSettings(discovery_min_listeners=10))
+
+    assert floored.version.endswith("+hw2-floor10-nodata")
+    assert "no listener counts" in caplog.text
+
+
+def test_scores_without_the_floor_are_unchanged() -> None:
+    settings = Item2VecSettings()
+    for c in [cand("A", "A", 0.83, 7), cand("B", "B", -0.2, 3), cand("C", "C", 0.61, 90_000)]:
+        fit = max(c.similarity, 0.0)
+        before = (
+            settings.similarity_weight * c.similarity
+            + settings.affinity_weight * 0.3
+            + settings.discovery_weight * fit * novelty(c.listen_count, 100_000)
+        )
+        assert score(c, {"a": 0.3, "b": 0.3, "c": 0.3}, 100_000, settings) == before
+
+
+def test_baseline_floor10_builds_with_a_floor_of_10(pool: ConnectionPool) -> None:
+    from kwamz_api.generators.methods import METHODS
+
+    gen = METHODS["baseline_floor10"].build(GeneratorDeps(pool=pool, catalog=None))
+
+    assert isinstance(gen, Item2VecGenerator)
+    assert gen._settings.discovery_min_listeners == 10  # pyright: ignore[reportPrivateUsage]
+    assert (
+        METHODS["baseline"].build(GeneratorDeps(pool=pool, catalog=None)).version.endswith("+hw2")
+    )
+
+
 def test_novelty_is_log_scaled() -> None:
     assert novelty(100_000, 100_000) == 0
     assert novelty(0, 100_000) == 1
@@ -526,8 +584,12 @@ def test_novelty_is_log_scaled() -> None:
 def test_settings_from_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ITEM2VEC_DISCOVERY_WEIGHT", "0.3")
     monkeypatch.setenv("ITEM2VEC_ARTIST_SPACING", "4")
+    monkeypatch.setenv("ITEM2VEC_DISCOVERY_MIN_LISTENERS", "10")
     settings = Item2VecSettings()
     assert (settings.discovery_weight, settings.artist_spacing) == (0.3, 4)
+    assert settings.discovery_min_listeners == 10
+    monkeypatch.delenv("ITEM2VEC_DISCOVERY_MIN_LISTENERS")
+    assert Item2VecSettings().discovery_min_listeners == 0
 
 
 # --- config ----------------------------------------------------------------------------
