@@ -1,6 +1,9 @@
 import { fireEvent, screen, waitFor } from "@testing-library/react-native";
 
 import type { RadioCheck } from "../src/api/client";
+import { Linking } from "react-native";
+
+import { MUSICBRAINZ_CREDIT, MUSICBRAINZ_URL } from "../src/components/MusicBrainzCredit";
 import { RadioCheckScreen, REPEATS, TEST_MODE } from "../src/screens/RadioCheckScreen";
 import { FakePlayer, fakeApi, json, renderScreen, song } from "../test-utils";
 
@@ -61,6 +64,16 @@ test("picking a seed asks for 20 new songs a radio, not counting the seed and sh
   await fireEvent.press(screen.getByTestId("repeats-ok"));
   expect(screen.queryByText(REPEATS.title)).toBeNull();
   expect(screen.getByTestId("progress")).toHaveTextContent("0 of 3 songs judged");
+});
+
+test("the radios credit MusicBrainz for the genre data", async () => {
+  await startCheck();
+
+  expect(screen.getByTestId("credit")).toHaveTextContent(MUSICBRAINZ_CREDIT);
+  const open = jest.spyOn(Linking, "openURL").mockResolvedValue(undefined);
+  await fireEvent.press(screen.getByTestId("credit-musicbrainz"));
+  expect(open).toHaveBeenCalledWith(MUSICBRAINZ_URL);
+  open.mockRestore();
 });
 
 test("one vote on a song in both radios shows in both and is sent once", async () => {

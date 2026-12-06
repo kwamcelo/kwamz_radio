@@ -132,9 +132,23 @@ class NoFill:
 
 
 def _all() -> tuple[RadioMethod, ...]:
-    from kwamz_api.generators.methods import baseline, stand_in, stand_in_personal
+    from kwamz_api.generators.methods import (
+        baseline,
+        baseline_labels,
+        stand_in,
+        stand_in_labels,
+        stand_in_personal,
+        stand_in_personal_labels,
+    )
 
-    return (baseline.METHOD, stand_in.METHOD, stand_in_personal.METHOD)
+    return (
+        baseline.METHOD,
+        stand_in.METHOD,
+        stand_in_personal.METHOD,
+        baseline_labels.METHOD,
+        stand_in_labels.METHOD,
+        stand_in_personal_labels.METHOD,
+    )
 
 
 METHODS: dict[str, RadioMethod] = {m.name: m for m in _all()}

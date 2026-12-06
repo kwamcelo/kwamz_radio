@@ -15,6 +15,7 @@ import {
 
 import type { RadioCheck, Song } from "../api/client";
 import { describeError, useApi } from "../api/context";
+import { MusicBrainzCredit } from "../components/MusicBrainzCredit";
 import { Notice } from "../components/Notice";
 import { Screen } from "../components/Screen";
 import { SongRow } from "../components/SongRow";
@@ -208,6 +209,8 @@ export function RadioCheckScreen({ onBack }: Props) {
         sections={sections}
         keyExtractor={(song, index) => `${song.id}-${index}`}
         stickySectionHeadersEnabled={false}
+        // Some methods filter by MusicBrainz genre tags.
+        ListFooterComponent={<MusicBrainzCredit />}
         renderSectionHeader={({ section: { radio } }) => (
           <Text style={styles.section} accessibilityRole="header">
             {radio.label}

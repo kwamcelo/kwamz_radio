@@ -50,8 +50,10 @@ TABLES: dict[str, list[list[str]]] = {
 }
 
 
-def write_fixture_dump(folder: Path, tables: dict[str, list[list[str]]] | None = None) -> Path:
-    path = folder / "mbdump.tar.bz2"
+def write_fixture_dump(
+    folder: Path, tables: dict[str, list[list[str]]] | None = None, name: str = "mbdump.tar.bz2"
+) -> Path:
+    path = folder / name
     with tarfile.open(path, "w:bz2") as tar:
         files = {"SCHEMA_SEQUENCE": "30\n"}
         for name, rows in (tables or TABLES).items():
