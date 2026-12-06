@@ -333,7 +333,7 @@ def test_the_check_methods_and_their_finders() -> None:
     assert list(METHODS)[:3] == ["baseline", "stand_in", "stand_in_personal"]
     baseline, plain, mine = list(METHODS.values())[:3]
     floor10 = METHODS["baseline_floor10"]
-    assert list(METHODS)[-1] == "baseline_floor10"
+    assert list(METHODS)[6] == "baseline_floor10"
     assert floor10.stand_in is None and floor10.available is baseline_floor10.has_listener_data
     assert baseline.stand_in is None and baseline.available() is True
     assert plain.stand_in == stand_in.FINDERS and plain.available is has_local_index

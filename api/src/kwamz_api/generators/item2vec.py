@@ -26,7 +26,9 @@
 3. Re-ranking: seed similarity + the user's like/ban affinity for the artist + a small
    discovery bonus for less-played songs that still fit (optionally only for songs with
    enough distinct listeners to trust), then picked greedily so no artist appears twice
-   within `artist_spacing` slots.
+   within `artist_spacing` slots. For the owner, with ITEM2VEC_REPLAYS (or the
+   `baseline_replays` radio method), songs they play to the end on many days count as
+   half a like for their artist (`replays`); model_version then ends in "+replays".
 
 If that cannot fill the radio (no embedding anywhere near the seed, or too few
 candidates), the rest comes from the DummyGenerator without its chart sources, so a
@@ -37,6 +39,7 @@ Weights and sizes come from ITEM2VEC_* settings (see Item2VecSettings).
 import logging
 import math
 import threading
+from collections import Counter
 from collections.abc import Sequence
 from functools import cache
 from pathlib import Path
@@ -68,6 +71,7 @@ from kwamz_api.generators.neighbours import (
     Neighbours,
     PgNeighbours,
 )
+from kwamz_api.generators.replays import OwnerReplays, replayed_artists
 from kwamz_api.generators.seeds import DEFAULT_FINDERS, FoundSeed, Personal, SeedFinder
 from kwamz_api.generators.seeds.personal import MIN_GROUP
 from kwamz_core.personal import PersonalPlaylists
@@ -79,7 +83,8 @@ from kwamz_core.radio import (
     RadioResult,
     SeedStrategy,
 )
-from kwamz_core.song_index import SongIndex
+from kwamz_core.replays import Replays
+from kwamz_core.song_index import SongIndex, credit_parts
 from kwamz_core.songs import Song, SongId, get_songs
 
 log = logging.getLogger(__name__)
@@ -138,6 +143,12 @@ class Item2VecSettings(BaseSettings):
     # this many, and is dropped if its cosine to the seed artist's songs is below this.
     personal_group: int = Field(default=25, ge=MIN_GROUP)
     personal_min_artist_similarity: float = 0.5
+    # Replays (`python -m kwamz_pipeline.personal replays`, replays.json in personal_dir):
+    # each song the owner played to the end on at least 5 days counts as this much of a
+    # like for its artist, in the owner's radios only. Off unless `replays`; the
+    # `baseline_replays` radio method always has it. Needs index_dir and personal_owner.
+    replays: bool = False
+    replays_weight: float = 0.5
 
     # Label filter (MusicBrainz artist genre tags, see kwamz_api.generators.labels): off
     # for normal radios unless `labels`; the `baseline_labels` radio method always has it.
@@ -166,6 +177,13 @@ def reranker_version(settings: Item2VecSettings, has_listeners: bool = True) -> 
     if floor <= 0:
         return RERANKER_VERSION
     return f"{RERANKER_VERSION}-floor{floor}" + ("" if has_listeners else "-nodata")
+
+
+def radio_version(base: str, *, labels: bool = False, replays: bool = False) -> str:
+    """The model and re-ranker (`base`), then what else shaped this radio, always in
+    this order: e.g. 'item2vec-2026-12-02+hw2-floor10+labels+replays'."""
+    steps = (("labels", labels), ("replays", replays))
+    return base + "".join(f"+{name}" for name, on in steps if on)
 
 
 def trusted(c: Candidate, min_listeners: int) -> bool:
@@ -255,6 +273,58 @@ def personal_from(settings: Item2VecSettings) -> Personal | None:
         group=settings.personal_group,
         min_artist_similarity=settings.personal_min_artist_similarity,
     )
+
+
+_replays_lock = threading.Lock()
+
+
+@cache
+def _find_replays(replays: Replays, index: SongIndex) -> Counter[str]:
+    artists = replayed_artists(replays, index)
+    log.info(
+        "replays: %d songs, %d in the model, %d artists",
+        len(replays.songs),
+        artists.total(),
+        len(artists),
+    )
+    return artists
+
+
+def _replayed_artists(replays: Replays, index: SongIndex) -> Counter[str]:
+    """Once per process and index (~10 s for thousands of songs), on the owner's first
+    radio; other owner radios wait for it, nothing else does."""
+    with _replays_lock:
+        return _find_replays(replays, index)
+
+
+def replays_from(settings: Item2VecSettings, neighbours: Neighbours) -> OwnerReplays | None:
+    """The owner's replayed songs' artists, when `replays` is on and it can work. The
+    file is read here (quick); its songs are found in the index on first use."""
+    if not settings.replays:
+        return None
+    if settings.personal_dir is None or settings.personal_owner is None:
+        log.warning("ITEM2VEC_REPLAYS needs ITEM2VEC_PERSONAL_DIR and _OWNER: not used")
+        return None
+    if not isinstance(neighbours, LocalNeighbours):
+        log.warning("ITEM2VEC_REPLAYS needs ITEM2VEC_INDEX_DIR: not used")
+        return None
+    try:
+        replays = Replays.load(settings.personal_dir.resolve())
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        log.warning("ITEM2VEC_REPLAYS: %s: not used", exc)
+        return None
+    index = neighbours.index
+    return OwnerReplays(settings.personal_owner, lambda: _replayed_artists(replays, index))
+
+
+def replayed_keys(artists: Counter[str]) -> Counter[str]:
+    """Per artist key, how many replayed songs credit them: the whole credit and each
+    name in it ("A feat. B" counts for "a feat. b", "a" and "b"), once per song."""
+    keys: Counter[str] = Counter()
+    for credit, songs in artists.items():
+        for key in {artist_key(credit), *(artist_key(p) for p in credit_parts(credit))}:
+            keys[key] += songs
+    return keys
 
 
 _searches: dict[tuple[Path, int], AppleSearch] = {}
@@ -355,6 +425,7 @@ class Item2VecGenerator:
         fill: RadioGenerator | None = None,
         neighbours: Neighbours | None = None,
         labels: LabelFilter | None = None,
+        replays: OwnerReplays | None = None,
     ) -> None:
         self._pool: ConnectionPool = deps.pool
         self._settings = settings or Item2VecSettings()
@@ -362,6 +433,7 @@ class Item2VecGenerator:
         # Charts are what everyone plays: never the way to fill a discovery radio.
         self._fill = fill or DummyGenerator(deps, charts=False)
         self._neighbours = neighbours or neighbours_from(self._settings, deps.catalog)
+        self._replays = replays or replays_from(self._settings, self._neighbours)
         # The item2vec model plus the re-ranker, e.g. 'item2vec-2026-11-25+hw2'. Read on
         # every generate (a publish switches the active model while the API runs), so it
         # names the model behind the latest radio.
@@ -406,16 +478,17 @@ class Item2VecGenerator:
         s = self._settings
         exclude = exclude | {seed.id}
         with self._pool.connection() as conn:
-            version = f"{self._neighbours.model_version(conn)}+{self._reranker}"
-            self.version = version
+            base = f"{self._neighbours.model_version(conn)}+{self._reranker}"
+            version = self.version = base
             found = self._neighbours.query_vector(conn, seed, self.fallbacks, user_id)
             if found is not None:
                 strategy, vector = found
                 query = FoundSeed(strategy, vector)
                 keep = self._label_filter(conn, seed)
-                if keep is not None:
-                    version = self.version = f"{version}+labels"
-                affinity = self._affinity(conn, user_id)
+                affinity, replayed = self._affinity(conn, user_id)
+                version = self.version = radio_version(
+                    base, labels=keep is not None, replays=replayed
+                )
                 candidates = _kept(
                     keep, self._neighbours.nearest(conn, vector, exclude, s.candidates)
                 )
@@ -483,9 +556,11 @@ class Item2VecGenerator:
         spaced = space_out(seed, [*picked, *extra], self._settings.artist_spacing, n)
         return [c.id for c in spaced]
 
-    def _affinity(self, conn: psycopg.Connection, user_id: UUID) -> dict[str, float]:
+    def _affinity(self, conn: psycopg.Connection, user_id: UUID) -> tuple[dict[str, float], bool]:
         """Per artist: (positive - bans) / (positive + bans + 1), in (-1, 1), where
-        positive = likes + `library_add_weight` x songs added to Apple Music."""
+        positive = likes + `library_add_weight` x songs added to Apple Music, plus for
+        the owner with replays on, `replays_weight` x their songs played on many days
+        (`replayed_keys`: every credited name). Also whether replays counted."""
         rows = conn.execute(
             "select s.artist, x.kind from ("
             "  select song_id, 'like' as kind from likes where user_id = %s"
@@ -504,10 +579,15 @@ class Item2VecGenerator:
                 bans[key] = bans.get(key, 0) + 1
             else:
                 positive[key] = positive.get(key, 0) + weights[kind]
-        return {
+        replays = self._replays
+        keys = replayed_keys(replays.load()) if replays and replays.owner == user_id else {}
+        for key, songs in keys.items():
+            positive[key] = positive.get(key, 0) + self._settings.replays_weight * songs
+        affinity = {
             a: (positive.get(a, 0) - bans.get(a, 0)) / (positive.get(a, 0) + bans.get(a, 0) + 1)
             for a in positive.keys() | bans.keys()
         }
+        return affinity, bool(keys)
 
 
 def _kept(keep: ArtistFilter | None, candidates: list[Candidate]) -> list[Candidate]:
