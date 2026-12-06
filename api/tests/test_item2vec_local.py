@@ -127,10 +127,15 @@ class World:
         fill: RadioGenerator | None = None,
         search: AppleSearch | None = None,
         labels: LabelFilter | None = None,
+        listeners: list[int | None] | None = None,
         **settings: Any,
     ) -> Item2VecGenerator:
         folder = write_index(
-            self.tmp_path / "index", self.items, self.vectors, version=f"item2vec-{self.tag}"
+            self.tmp_path / "index",
+            self.items,
+            self.vectors,
+            version=f"item2vec-{self.tag}",
+            listeners=listeners,
         )
         index = SongIndex.load(folder, unmatched=search is not None)
         config = Item2VecSettings(**settings)
@@ -901,3 +906,91 @@ def test_the_label_filter_runs_before_apple_search_and_never_tops_up(
     titles = [s.title for s in stored(db, result.tracks)]
     assert len(titles) == 8  # 5 + 3 found on Apple; short, and not topped up
     assert all(t.startswith(("Fits ", "HiddenFits ")) for t in titles)
+
+
+def test_candidates_carry_their_distinct_listeners(
+    world: World, db: psycopg.Connection, tmp_path: Path
+) -> None:
+    a = direction(world.rng)
+    rows = world.cluster("Near", a, 3)
+    listeners = [25, None, 3]
+    folder = write_index(tmp_path / "index", world.items, world.vectors, listeners=listeners)
+    neighbours = LocalNeighbours(SongIndex.load(folder))
+
+    found = neighbours.nearest(db, np.asarray(a, np.float32), frozenset(), 3)
+
+    assert {c.row: c.listeners for c in found} == dict(zip(rows, listeners, strict=True))
+
+
+def test_with_listener_data_the_floor_is_named_without_nodata(
+    world: World, pool: ConnectionPool, tmp_path: Path
+) -> None:
+    world.cluster("Near", direction(world.rng), 2)
+    with_data = write_index(tmp_path / "a", world.items, world.vectors, listeners=[10, 3])
+    without = write_index(tmp_path / "b", world.items, world.vectors)
+    deps = GeneratorDeps(pool=pool, catalog=None)
+    floor = Item2VecSettings(discovery_min_listeners=10)
+
+    on = Item2VecGenerator(deps, floor, neighbours=LocalNeighbours(SongIndex.load(with_data)))
+    off = Item2VecGenerator(deps, floor, neighbours=LocalNeighbours(SongIndex.load(without)))
+
+    assert on.version.endswith("+hw2-floor10")
+    assert off.version.endswith("+hw2-floor10-nodata")
+
+
+def test_baseline_floor10_is_only_available_with_listener_data(
+    world: World, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from kwamz_api.generators.methods import METHODS
+    from kwamz_core.song_index import LISTENERS_FILE
+
+    available = METHODS["baseline_floor10"].available
+    monkeypatch.delenv("ITEM2VEC_INDEX_DIR", raising=False)
+    monkeypatch.chdir(tmp_path)  # no .env
+    assert not available()  # no local index: database neighbours have no listeners
+
+    world.cluster("Near", direction(world.rng), 2)
+    folder = write_index(tmp_path / "index", world.items, world.vectors, version="item2vec-a")
+    monkeypatch.setenv("ITEM2VEC_INDEX_DIR", str(folder))
+    assert not available()  # no listeners.parquet
+
+    write_index(folder, world.items, world.vectors, version="item2vec-a", listeners=[10, 3])
+    assert available()
+    assert SongIndex.load(folder).has_listeners
+
+    stale = tmp_path / "stale"
+    write_index(stale, world.items, world.vectors, version="item2vec-b", listeners=[10, 3])
+    (folder / LISTENERS_FILE).write_bytes((stale / LISTENERS_FILE).read_bytes())
+    assert not available()  # made for another model
+
+
+def test_the_floor_and_the_label_filter_work_together(
+    world: World, pool: ConnectionPool, db: psycopg.Connection
+) -> None:
+    seed_artist, fits, other = (str(uuid.uuid4()) for _ in range(3))
+    a = direction(world.rng)
+    world.cluster("Fits", a, 6, noise=0.3, artist_mbid=fits)
+    world.cluster("Other", a, 6, noise=0.3, artist_mbid=other)
+    seed_row = world.item("Seed", "Seed Artist", a, artist_mbid=seed_artist)
+    seed = world.app_song(
+        "Seed", "Seed Artist", apple_id=world.items[seed_row]["apple_id"], artist_mbid=seed_artist
+    )
+    tags = ArtistTags(
+        {seed_artist: {"reggaeton": 1}, fits: {"reggaeton": 2}, other: {"afrobeats": 1}}, {}
+    )
+    listeners: list[int | None] = [50, 2, 50, None, 50, 2, *[50] * 6, 50]
+    gen = world.generator(
+        pool,
+        labels=LabelFilter(tags, 0.15),
+        listeners=listeners,
+        discovery_min_listeners=10,
+        candidates=50,
+        widen_to=50,
+    )
+
+    result = gen.generate(uuid.uuid4(), seed)
+
+    # floor first (part of the re-ranker), then the label filter
+    assert result.model_version == f"item2vec-{world.tag}+hw2-floor10+labels"
+    titles = [s.title for s in stored(db, result.tracks)]
+    assert len(titles) == 6 and all(t.startswith("Fits ") for t in titles)

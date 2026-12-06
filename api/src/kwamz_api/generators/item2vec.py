@@ -22,8 +22,9 @@
    dropped first, before Apple search too (`labels`). When it filters, model_version
    ends in "+labels" and a short radio is not topped up.
 3. Re-ranking: seed similarity + the user's like/ban affinity for the artist + a small
-   discovery bonus for less-played songs that still fit, then picked greedily so no
-   artist appears twice within `artist_spacing` slots.
+   discovery bonus for less-played songs that still fit (optionally only for songs with
+   enough distinct listeners to trust), then picked greedily so no artist appears twice
+   within `artist_spacing` slots.
 
 If that cannot fill the radio (no embedding anywhere near the seed, or too few
 candidates), the rest comes from the DummyGenerator without its chart sources, so a
@@ -105,6 +106,10 @@ class Item2VecSettings(BaseSettings):
     library_add_weight: float = 2.0
     # Bonus for less-played songs, scaled by how well they fit (see `score`). 0 turns it off.
     discovery_weight: float = 0.1
+    # Trust floor: only songs with at least this many distinct ListenBrainz listeners get
+    # the discovery bonus (fewer, or unknown, can look obscure from one person's habits).
+    # They can still be picked, on similarity. 0 turns the floor off.
+    discovery_min_listeners: int = Field(default=0, ge=0)
     # No artist twice within this many consecutive slots.
     artist_spacing: int = 3
     # Fallback query vectors are averaged over at most this many artists / songs.
@@ -146,16 +151,36 @@ def novelty(listen_count: int, max_count: int) -> float:
     return 1.0 - math.log1p(max(listen_count, 0)) / math.log1p(max_count)
 
 
+def reranker_version(settings: Item2VecSettings, has_listeners: bool = True) -> str:
+    """RERANKER_VERSION, plus the trust floor when it's on (e.g. 'hw2-floor10'), marked
+    '-nodata' when no song's listeners are known (then no song gets the bonus)."""
+    floor = settings.discovery_min_listeners
+    if floor <= 0:
+        return RERANKER_VERSION
+    return f"{RERANKER_VERSION}-floor{floor}" + ("" if has_listeners else "-nodata")
+
+
+def trusted(c: Candidate, min_listeners: int) -> bool:
+    """Whether enough people played it for its obscurity to mean something."""
+    return min_listeners <= 0 or (c.listeners is not None and c.listeners >= min_listeners)
+
+
 def score(
     c: Candidate, affinity: dict[str, float], max_count: int, settings: Item2VecSettings
 ) -> float:
     fit = max(c.similarity, 0.0)
+    # Only songs that fit get much of the bonus: an obscure but unrelated song gains
+    # nothing, an obscure song as close as the hits gains up to the full weight. Songs
+    # too few people played (below the trust floor) get none.
+    discovery = (
+        settings.discovery_weight * fit * novelty(c.listen_count, max_count)
+        if trusted(c, settings.discovery_min_listeners)
+        else 0.0
+    )
     return (
         settings.similarity_weight * c.similarity
         + settings.affinity_weight * affinity.get(artist_key(c.artist), 0.0)
-        # Only songs that fit get much of the bonus: an obscure but unrelated song gains
-        # nothing, an obscure song as close as the hits gains up to the full weight.
-        + settings.discovery_weight * fit * novelty(c.listen_count, max_count)
+        + discovery
     )
 
 
@@ -303,7 +328,15 @@ class Item2VecGenerator:
         # The item2vec model plus the re-ranker, e.g. 'item2vec-2026-11-25+hw2'. Read on
         # every generate (a publish switches the active model while the API runs), so it
         # names the model behind the latest radio.
-        self.version = f"{NO_MODEL}+{RERANKER_VERSION}"
+        has_listeners = self._neighbours.has_listeners
+        if self._settings.discovery_min_listeners > 0 and not has_listeners:
+            log.warning(
+                "ITEM2VEC_DISCOVERY_MIN_LISTENERS=%d but no listener counts (needs the local"
+                " index with a current listeners.parquet): no song gets the discovery bonus",
+                self._settings.discovery_min_listeners,
+            )
+        self._reranker = reranker_version(self._settings, has_listeners)
+        self.version = f"{NO_MODEL}+{self._reranker}"
 
     @property
     def neighbours(self) -> Neighbours:
@@ -336,7 +369,7 @@ class Item2VecGenerator:
         s = self._settings
         exclude = exclude | {seed.id}
         with self._pool.connection() as conn:
-            version = f"{self._neighbours.model_version(conn)}+{RERANKER_VERSION}"
+            version = f"{self._neighbours.model_version(conn)}+{self._reranker}"
             self.version = version
             found = self._neighbours.query_vector(conn, seed, self.fallbacks, user_id)
             if found is not None:

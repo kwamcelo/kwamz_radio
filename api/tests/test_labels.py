@@ -181,9 +181,11 @@ def generator(pool: ConnectionPool, labels: LabelFilter, candidates: int) -> Ite
     return Item2VecGenerator(deps, config, fill=NoFill(), labels=labels)
 
 
-def artists_of(db: psycopg.Connection, tracks: list[uuid.UUID]) -> set[str]:
-    songs = get_songs(db, tracks)
-    return {songs[t].artist.split(" ")[0] for t in tracks}
+def artists_of(data: Data, tracks: list[uuid.UUID]) -> set[str]:
+    """The artists of the picks that are this test's own songs. Other tests' songs share
+    the database, and the approximate (HNSW) search can return one of them."""
+    songs = get_songs(data.db, tracks)
+    return {songs[t].artist.split(" ")[0] for t in tracks if songs[t].artist.endswith(data.tag)}
 
 
 def others(data: Data, count: int = 5) -> tuple[list[float], uuid.UUID]:
@@ -218,7 +220,7 @@ def test_drops_neighbours_whose_artist_does_not_fit_and_never_tops_up(
     result = generator(pool, LabelFilter(tags, 0.15), 15).generate(uuid.uuid4(), seed)
 
     assert result.model_version.endswith("+hw2+labels")
-    assert artists_of(db, result.tracks) == {"Fits", "Untagged"}
+    assert artists_of(data, result.tracks) == {"Fits", "Untagged"}
     assert len(result.tracks) == 10  # short: the dropped songs aren't replaced
 
 
@@ -234,7 +236,7 @@ def test_a_seed_artist_without_tags_filters_nothing(
     result = generator(pool, LabelFilter(tags, 0.15), 5).generate(uuid.uuid4(), seed)
 
     assert "+labels" not in result.model_version
-    assert artists_of(db, result.tracks) == {"Other"}
+    assert artists_of(data, result.tracks) == {"Other"}
 
 
 def test_a_known_untagged_seed_artist_is_not_swapped_for_a_tagged_namesake(
@@ -255,7 +257,7 @@ def test_a_known_untagged_seed_artist_is_not_swapped_for_a_tagged_namesake(
     result = generator(pool, LabelFilter(tags, 0.15), 5).generate(uuid.uuid4(), seed)
 
     assert "+labels" not in result.model_version
-    assert artists_of(db, result.tracks) == {"Other"}
+    assert artists_of(data, result.tracks) == {"Other"}
 
 
 def test_a_seed_without_an_artist_mbid_is_found_by_its_unique_name(
@@ -443,6 +445,7 @@ def test_labelled_stand_ins_use_the_stand_in_finders_and_the_labels_build() -> N
         "baseline_labels",
         "stand_in_labels",
         "stand_in_personal_labels",
+        "baseline_floor10",
     ]
 
 

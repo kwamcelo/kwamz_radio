@@ -64,9 +64,17 @@ class Candidate:
     apple_id: str | None = None  # local candidates: the Apple song it plays as
     apple: AppleSong | None = None  # found by Apple search: the index has no Apple ID
     artist_mbid: str | None = None  # first credited artist, when known (label filter)
+    # Distinct ListenBrainz users who played it (local index with listeners.parquet);
+    # None when unknown.
+    listeners: int | None = None
 
 
 class Neighbours(Protocol):
+    @property
+    def has_listeners(self) -> bool:
+        """Whether candidates carry their distinct listeners (for the trust floor)."""
+        ...
+
     def model_version(self, conn: psycopg.Connection) -> str: ...
 
     def query_vector(
@@ -114,6 +122,10 @@ def _scalar(conn: psycopg.Connection, query: str, params: Sequence[object]) -> s
 
 
 class PgNeighbours:
+    @property
+    def has_listeners(self) -> bool:
+        return False
+
     def model_version(self, conn: psycopg.Connection) -> str:
         return active_model(conn) or NO_MODEL
 
@@ -255,6 +267,10 @@ class LocalNeighbours:
         # Stand-in ids for candidates without a `songs` row, stable per index row.
         self._namespace = uuid.uuid5(uuid.NAMESPACE_URL, f"kwamz-index:{index.version}")
 
+    @property
+    def has_listeners(self) -> bool:
+        return self.index.has_listeners
+
     def model_version(self, conn: psycopg.Connection) -> str:
         return self.index.version
 
@@ -321,6 +337,7 @@ class LocalNeighbours:
                     artist=item.artist or "",
                     similarity=similarity,
                     listen_count=item.listens,
+                    listeners=item.listeners,
                     row=row,
                     apple_id=item.apple_id,
                     artist_mbid=item.artist_mbid,
@@ -376,6 +393,7 @@ class LocalNeighbours:
                     artist=item.artist or "",
                     similarity=similarity,
                     listen_count=item.listens,
+                    listeners=item.listeners,
                     row=row,
                     apple_id=song.apple_id,
                     apple=song,

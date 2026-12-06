@@ -10,6 +10,8 @@ a folder on disk instead (written by `python -m kwamz_ml.item2vec index`):
     isrcs.parquet    isrc -> row, every ISRC MusicBrainz lists for a model song
     names.parquet    title hash -> row, to find a seed by title + artist (optional:
                      `python -m kwamz_ml.item2vec names <folder>` adds it to an index)
+    listeners.parquet  row i = how many ListenBrainz users played item i (optional:
+                     `python -m kwamz_ml.item2vec listeners <folder>` adds it)
 
 Only songs with an Apple ID are returned as neighbours. Loaded with `unmatched=True`, it
 also finds the nearest songs without one (for an Apple search by artist + title at radio
@@ -43,6 +45,8 @@ ITEMS_FILE = "items.parquet"
 ISRCS_FILE = "isrcs.parquet"
 NAMES_FILE = "names.parquet"
 NAMES_ITEMS_KEY = "items"  # names.parquet metadata: the item count it was made from
+LISTENERS_FILE = "listeners.parquet"  # same item-count metadata as names.parquet
+LISTENERS_VERSION_KEY = "version"  # listeners.parquet metadata: the index's model version
 
 log = logging.getLogger(__name__)
 
@@ -66,6 +70,8 @@ ISRCS_SCHEMA = pa.schema(
 NAMES_SCHEMA = pa.schema(
     [pa.field("title", pa.int64(), nullable=False), pa.field("row", pa.int32(), nullable=False)]
 )
+# Distinct users who played each item; null for an item not found in the sessions.
+LISTENERS_SCHEMA = pa.schema([pa.field("listeners", pa.int32())])
 
 # Rows read from disk at a time when building the unmatched songs' vectors.
 CHUNK_ROWS = 1_000_000
@@ -89,6 +95,7 @@ class IndexItem:
     apple_id: str | None
     duration_ms: int | None
     genres: list[str]
+    listeners: int | None = None  # distinct users; None without listeners.parquet
 
 
 def _unit_rows(matrix: npt.NDArray[np.float32]) -> npt.NDArray[np.float32]:
@@ -123,6 +130,56 @@ def name_table(titles: Iterable[str | None]) -> pa.Table:
     return table.replace_schema_metadata({NAMES_ITEMS_KEY: str(count)})
 
 
+def listener_table(
+    listeners: npt.NDArray[np.int32], known: npt.NDArray[np.bool_], version: str
+) -> pa.Table:
+    """What listeners.parquet holds: one count per item, null where not `known`, plus
+    the item count and the index's model version it was made for (to spot a stale file)."""
+    column = pa.array(listeners, pa.int32(), mask=~known)
+    table = pa.table({"listeners": column}, schema=LISTENERS_SCHEMA)
+    return table.replace_schema_metadata(
+        {NAMES_ITEMS_KEY: str(len(listeners)), LISTENERS_VERSION_KEY: version}
+    )
+
+
+def _made_from(
+    table: pa.Table, items: int, name: str, what: str, version: str | None = None
+) -> bool:
+    """Whether an optional file was made from this many items (and, when given, for this
+    model version); else it's stale and a warning says so."""
+    meta = table.schema.metadata or {}
+    made_from = meta.get(NAMES_ITEMS_KEY.encode(), b"").decode(errors="replace")
+    made_for = meta.get(LISTENERS_VERSION_KEY.encode(), b"").decode(errors="replace")
+    stale = None
+    if made_from != str(items):
+        stale = f"was made from {made_from or 'unknown'} items, not {items}"
+    elif version is not None and made_for != version:
+        stale = f"was made for model {made_for or 'unknown'}, not {version}"
+    if stale is None:
+        return True
+    log.warning("%s %s (rerun `item2vec %s`): %s", name, stale, name.split(".")[0], what)
+    return False
+
+
+def _read_optional(path: Path, schema: pa.Schema) -> pa.Table | None:
+    if not path.exists():
+        return None
+    # Reading with a schema drops the file's metadata: keep it.
+    return pq.read_table(path, schema=schema).replace_schema_metadata(pq.read_schema(path).metadata)
+
+
+def has_current_listeners(folder: Path) -> bool:
+    """Whether an index folder has a listeners.parquet made for it, checked from file
+    metadata only (no loading): what `SongIndex.has_listeners` will say once loaded."""
+    path = folder / LISTENERS_FILE
+    if not path.exists():
+        return False
+    version = json.loads((folder / META_FILE).read_text())["version"]
+    items = pq.read_metadata(folder / ITEMS_FILE).num_rows
+    header = pq.read_schema(path).empty_table()
+    return _made_from(header, items, LISTENERS_FILE, "no song's listeners are known", version)
+
+
 # Credit separators: "A & B", "A, B", "A; B", "A x B", "A feat. B", "A with B".
 _CREDIT_SPLIT = re.compile(r"\s*(?:[&,;]|\s[x×]\s|\b(?:feat\.?|ft\.?|featuring|with)\s)\s*", re.I)
 
@@ -145,6 +202,7 @@ class SongIndex:
 
     def __init__(self, meta: dict[str, Any], vectors: npt.NDArray[np.float32], items: pa.Table,
                  isrcs: pa.Table, names: pa.Table | None = None, *,
+                 listeners: pa.Table | None = None,
                  unmatched: bool = False) -> None:  # fmt: skip
         if len(vectors) != items.num_rows:
             raise ValueError(f"{len(vectors)} vectors for {items.num_rows} items")
@@ -162,17 +220,17 @@ class SongIndex:
         # Sorted title hashes and their rows (~140 MB for 11 M songs); None for an index
         # built before names.parquet.
         self._names: tuple[npt.NDArray[np.int64], npt.NDArray[np.int32]] | None = None
-        if names is not None:
-            made_from = (names.schema.metadata or {}).get(NAMES_ITEMS_KEY.encode())
-            if made_from is None or int(made_from) != items.num_rows:
-                log.warning(
-                    "names.parquet was made from %s items, not %s (rerun `item2vec names`):"
-                    " seeds won't be found by name",
-                    made_from.decode() if made_from else "unknown",
-                    items.num_rows,
-                )
-            else:
-                self._names = (names["title"].to_numpy(), names["row"].to_numpy())
+        if names is not None and _made_from(
+            names, items.num_rows, NAMES_FILE, "seeds won't be found by name"
+        ):
+            self._names = (names["title"].to_numpy(), names["row"].to_numpy())
+        # Distinct listeners per row (-1 = unknown), ~45 MB; None without the file.
+        self._listeners: npt.NDArray[np.int32] | None = None
+        if listeners is not None and _made_from(
+            listeners, items.num_rows, LISTENERS_FILE, "no song's listeners are known",
+            self.version,
+        ):  # fmt: skip
+            self._listeners = pc.fill_null(listeners["listeners"], -1).to_numpy()
         self._unmatched: Rows = np.empty(0, dtype=np.int64)
         self._unmatched_unit = np.empty((0, vectors.shape[1]), dtype=np.float16)
         if unmatched:
@@ -184,13 +242,9 @@ class SongIndex:
         vectors = np.load(folder / VECTORS_FILE, mmap_mode="r")
         items = pq.read_table(folder / ITEMS_FILE, schema=ITEMS_SCHEMA)
         isrcs = pq.read_table(folder / ISRCS_FILE, schema=ISRCS_SCHEMA)
-        names_path = folder / NAMES_FILE
-        names = None
-        if names_path.exists():  # reading with a schema drops the file's metadata: keep it
-            names = pq.read_table(names_path, schema=NAMES_SCHEMA).replace_schema_metadata(
-                pq.read_schema(names_path).metadata
-            )
-        return cls(meta, vectors, items, isrcs, names, unmatched=unmatched)
+        names = _read_optional(folder / NAMES_FILE, NAMES_SCHEMA)
+        listeners = _read_optional(folder / LISTENERS_FILE, LISTENERS_SCHEMA)
+        return cls(meta, vectors, items, isrcs, names, listeners=listeners, unmatched=unmatched)
 
     def _load_unmatched(self) -> None:
         def valid(column: str) -> npt.NDArray[np.bool_]:
@@ -207,6 +261,11 @@ class SongIndex:
 
     def __len__(self) -> int:
         return self._items.num_rows
+
+    @property
+    def has_listeners(self) -> bool:
+        """Whether each song's distinct listeners are known (a current listeners.parquet)."""
+        return self._listeners is not None
 
     @property
     def playable(self) -> int:
@@ -315,8 +374,16 @@ class SongIndex:
         return np.flatnonzero(shared == best) if best > 0 else np.empty(0, dtype=np.int64)
 
     def items(self, rows: Sequence[int] | Rows) -> list[IndexItem]:
-        taken = self._items.take(pa.array(np.asarray(rows, dtype=np.int64)))
-        return [IndexItem(row=int(r), **d) for r, d in zip(rows, taken.to_pylist(), strict=True)]
+        at = np.asarray(rows, dtype=np.int64)
+        taken = self._items.take(pa.array(at))
+        if self._listeners is None:
+            counts: list[int | None] = [None] * len(at)
+        else:
+            counts = [c if c >= 0 else None for c in self._listeners[at].tolist()]
+        return [
+            IndexItem(row=int(r), listeners=n, **d)
+            for r, n, d in zip(rows, counts, taken.to_pylist(), strict=True)
+        ]
 
     # --- vectors ---------------------------------------------------------------------
 

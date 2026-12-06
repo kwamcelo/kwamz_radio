@@ -1,4 +1,5 @@
-"""CLI: `uv run python -m kwamz_ml.item2vec {train,publish,resolve,coverage,index,names} ...`.
+"""CLI: `uv run python -m kwamz_ml.item2vec {train,publish,resolve,coverage,index,names,
+listeners} ...`.
 
 See README.md ("item2vec").
 """
@@ -17,6 +18,7 @@ import psycopg
 
 from kwamz_ml.item2vec.coverage import DEFAULT_BATCH, DEFAULT_TOP
 from kwamz_ml.item2vec.index import DEFAULT_INDEX_DIR, DEFAULT_WORKERS
+from kwamz_ml.item2vec.listeners import DEFAULT_COMPACT
 from kwamz_ml.item2vec.train import TrainParams
 
 if TYPE_CHECKING:
@@ -164,6 +166,17 @@ def cmd_names(args: argparse.Namespace) -> None:
     print(f"names.parquet written for {write_names(args.index):,} songs in {args.index}")
 
 
+def cmd_listeners(args: argparse.Namespace) -> None:
+    from kwamz_ml.item2vec.listeners import write_listeners
+
+    def progress(done: int, total: int) -> None:
+        if done % 100 == 0 or done == total:
+            logging.info("listeners: %d of %d sessions files", done, total)
+
+    songs, found = write_listeners(args.index, args.compact, work=args.work, progress=progress)
+    print(f"listeners.parquet written for {songs:,} songs ({found:,} in the sessions)")
+
+
 def _source(parser: argparse.ArgumentParser) -> None:
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--model", type=Path, help="model folder: rank by its vocabulary counts")
@@ -232,6 +245,17 @@ def main(argv: list[str] | None = None) -> None:
     )
     n.add_argument("index", type=Path, help="index folder, e.g. data/item2vec-index/<version>")
     n.set_defaults(func=cmd_names)
+
+    ls = sub.add_parser(
+        "listeners", help="add listeners.parquet (distinct users per song) to a built index"
+    )
+    ls.add_argument("index", type=Path, help="index folder, e.g. data/item2vec-index/<version>")
+    ls.add_argument(
+        "--compact", type=Path, default=DEFAULT_COMPACT,
+        help="compact sessions the model was trained on (kwamz_pipeline.listenbrainz)",
+    )  # fmt: skip
+    ls.add_argument("--work", type=Path, help="folder for temporary files (default: system temp)")
+    ls.set_defaults(func=cmd_listeners)
 
     args = parser.parse_args(argv)
     args.func(args)
