@@ -15,12 +15,25 @@ from psycopg_pool import ConnectionPool
 from kwamz_core.songs import AppleSong, Song, SongContext, SongId
 
 # "fallback_personal": a stand-in from the owner's own playlists (owner's radios only).
+# "fallback_release": a stand-in from the songs on the seed's own release.
 type SeedStrategy = Literal[
-    "direct", "fallback_artist", "fallback_similar_artist", "fallback_genre", "fallback_personal"
+    "direct",
+    "fallback_artist",
+    "fallback_similar_artist",
+    "fallback_genre",
+    "fallback_personal",
+    "fallback_release",
 ]
 
 SEED_STRATEGIES: frozenset[str] = frozenset(
-    {"direct", "fallback_artist", "fallback_similar_artist", "fallback_genre", "fallback_personal"}
+    {
+        "direct",
+        "fallback_artist",
+        "fallback_similar_artist",
+        "fallback_genre",
+        "fallback_personal",
+        "fallback_release",
+    }
 )
 RADIO_LENGTH = 20
 

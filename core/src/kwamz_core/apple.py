@@ -8,7 +8,7 @@ from typing import Any
 import httpx
 import jwt
 
-from kwamz_core.songs import AppleSong, SongContext
+from kwamz_core.songs import AppleRelease, AppleSong, SongContext
 
 API_BASE = "https://api.music.apple.com"
 # Apple allows up to ~6 months; a shorter life limits the damage of a leaked token.
@@ -17,6 +17,10 @@ REFRESH_MARGIN_S = 3600
 SEARCH_LIMIT = 25  # Apple's maximum per request
 VIEW_LIMIT = 20
 CHART_LIMIT = 50
+# Tracks per `albums/{id}/tracks` page: Apple accepts up to 300 (checked 2026-12), so a
+# release is normally one request; longer ones are read up to ALBUM_TRACKS_MAX.
+ALBUM_TRACKS_LIMIT = 300
+ALBUM_TRACKS_MAX = 300
 ISRC_FILTER_LIMIT = 25  # ISRCs per `filter[isrc]` request
 MUSIC_GENRE_ID = "34"  # the umbrella "Music" genre every song has
 
@@ -105,6 +109,37 @@ class AppleMusicClient:
         return SongContext(
             artist_ids=_ids(rels.get("artists", {})),
             genre_ids=[g for g in _ids(rels.get("genres", {})) if g != MUSIC_GENRE_ID],
+        )
+
+    def song_release(self, apple_id: str) -> AppleRelease | None:
+        """The release this catalog song is on (its first album) with the release's
+        songs, or None when Apple lists no album for it."""
+        body = self._get(f"songs/{apple_id}", {"include": "albums"})
+        data = body.get("data") or [{}]
+        albums = data[0].get("relationships", {}).get("albums", {}).get("data", [])
+        if not albums or "id" not in albums[0]:
+            return None
+        album = albums[0]
+        attrs = album.get("attributes", {})
+        tracks: list[AppleSong] = []
+        offset = 0
+        while offset < ALBUM_TRACKS_MAX:
+            params: dict[str, str | int] = {"limit": ALBUM_TRACKS_LIMIT}
+            if offset:
+                params["offset"] = offset
+            page = self._get(f"albums/{album['id']}/tracks", params)
+            tracks += _songs(page.get("data", []))
+            # Apple's `next` names the offset to ask for (it may page by less than asked).
+            following = int(httpx.URL(page.get("next") or "").params.get("offset") or 0)
+            if following <= offset:
+                break
+            offset = following
+        return AppleRelease(
+            album_id=album["id"],
+            name=attrs.get("name", ""),
+            artist=attrs.get("artistName", ""),
+            compilation=bool(attrs.get("isCompilation", False)),
+            tracks=tracks,
         )
 
     def artist_top_songs(self, artist_id: str) -> list[AppleSong]:

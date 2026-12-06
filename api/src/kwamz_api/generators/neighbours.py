@@ -6,7 +6,8 @@
   song. A picked song gets its `songs` row only when a radio uses it, so the database
   stays small however many songs the model knows. Its query vector comes from the
   seed finders in `kwamz_api.generators.seeds`, tried in order (with the owner's
-  playlists, when loaded, for the owner's radios). With an `AppleSearch`, the nearest
+  playlists, when loaded, for the owner's radios; with `AppleReleases`, the seed's
+  release on Apple Music). With an `AppleSearch`, the nearest
   songs the index has no Apple ID for are looked up on Apple Music by artist + title,
   and those found join the candidates.
 
@@ -26,6 +27,7 @@ import numpy as np
 import psycopg
 
 from kwamz_api.generators import lookups
+from kwamz_api.generators.apple_release import AppleReleases
 from kwamz_api.generators.apple_search import AppleSearch, SearchQuery
 from kwamz_api.generators.lookups import parse_uuid
 from kwamz_api.generators.seeds import (
@@ -255,15 +257,18 @@ class LocalNeighbours:
         search: AppleSearch | None = None,
         search_neighbours: int = 0,
         personal: Personal | None = None,
+        releases: AppleReleases | None = None,
     ) -> None:
         """With `search`, up to `search_neighbours` of the nearest songs without an
         Apple ID are looked up per radio (see `searched`). `personal`: the owner's
-        playlists, for the owner's radios."""
+        playlists, for the owner's radios. `releases`: seeds' releases on Apple Music,
+        for the same-release stand-in."""
         self.index = index
         self.finders = finders
         self.search = search
         self.search_neighbours = search_neighbours
         self.personal = personal
+        self.releases = releases
         # Stand-in ids for candidates without a `songs` row, stable per index row.
         self._namespace = uuid.uuid5(uuid.NAMESPACE_URL, f"kwamz-index:{index.version}")
 
@@ -304,7 +309,7 @@ class LocalNeighbours:
     def _context(
         self, conn: psycopg.Connection, seed: Song, fallbacks: Fallbacks, user_id: UUID | None
     ) -> SeedContext:
-        return SeedContext(conn, seed, self.index, fallbacks, user_id, self.personal)
+        return SeedContext(conn, seed, self.index, fallbacks, user_id, self.personal, self.releases)
 
     def _excluded(
         self, conn: psycopg.Connection, exclude: frozenset[SongId]

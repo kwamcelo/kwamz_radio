@@ -35,6 +35,16 @@ class AppleSong(BaseModel):
     genres: list[str] = []
 
 
+class AppleRelease(BaseModel):
+    """The album, EP or single a catalog song is on, with its songs in order."""
+
+    album_id: str
+    name: str
+    artist: str
+    compilation: bool = False
+    tracks: list[AppleSong] = []
+
+
 class SongContext(BaseModel):
     """Catalog ids related to a song, used to look for similar music."""
 

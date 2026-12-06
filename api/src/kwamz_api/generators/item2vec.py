@@ -6,6 +6,8 @@
    its title and artist. Without one, in order:
    - "fallback_personal" (the owner's radios, local index only): the weighted mean of
      the songs sharing the most of the owner's playlists with the seed;
+   - "fallback_release" (local index and Apple Music): the mean of the model songs on
+     the seed's own release (`seeds.release`);
    - "fallback_artist": the mean of the seed artist's songs;
    - "fallback_similar_artist": the mean over the seed artist's most similar artists
      (`similar_artists`) of each artist's mean song;
@@ -45,7 +47,10 @@ from psycopg_pool import ConnectionPool
 from pydantic import Field
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
+from kwamz_api.generators.apple_release import AppleReleases, ReleaseCache, ReleaseCatalog
+from kwamz_api.generators.apple_release import cache_path as release_cache_path
 from kwamz_api.generators.apple_search import (
+    ApplePause,
     AppleSearch,
     SearchCache,
     SongSearch,
@@ -120,6 +125,9 @@ class Item2VecSettings(BaseSettings):
     # how long a radio waits for those answers (late ones are cached for the next radio).
     apple_search_neighbours: int = 40
     apple_search_budget_s: float = 3.0
+    # With the local index and Apple Music set up: how long a radio waits for the seed's
+    # release ("fallback_release"); a late answer is cached for the next radio. 0: off.
+    apple_release_budget_s: float = 2.0
 
     # The owner's playlists (`python -m kwamz_pipeline.personal playlists`), e.g.
     # data/personal, and the owner's app user id: only the owner's radios use them, for
@@ -251,6 +259,12 @@ def personal_from(settings: Item2VecSettings) -> Personal | None:
 
 _searches: dict[tuple[Path, int], AppleSearch] = {}
 _searches_lock = threading.Lock()
+# One per catalog: a 429 from any radio-time lookup pauses them all.
+_pauses: dict[int, ApplePause] = {}
+
+
+def _pause(catalog: object) -> ApplePause:
+    return _pauses.setdefault(id(catalog), ApplePause())
 
 
 def _apple_search(path: Path, catalog: SongSearch) -> AppleSearch:
@@ -258,8 +272,22 @@ def _apple_search(path: Path, catalog: SongSearch) -> AppleSearch:
     with _searches_lock:
         key = (path, id(catalog))
         if key not in _searches:
-            _searches[key] = AppleSearch(catalog, SearchCache(path))
+            _searches[key] = AppleSearch(catalog, SearchCache(path), pause=_pause(catalog))
         return _searches[key]
+
+
+_releases: dict[tuple[Path, int], AppleReleases] = {}
+
+
+def _apple_releases(path: Path, catalog: ReleaseCatalog, budget_s: float) -> AppleReleases:
+    """Once per process (and catalog), like `_apple_search`."""
+    with _searches_lock:
+        key = (path, id(catalog))
+        if key not in _releases:
+            _releases[key] = AppleReleases(
+                catalog, ReleaseCache(path), budget_s, pause=_pause(catalog)
+            )
+        return _releases[key]
 
 
 def close_searches() -> None:
@@ -268,6 +296,10 @@ def close_searches() -> None:
         for search in _searches.values():
             search.close()
         _searches.clear()
+        for releases in _releases.values():
+            releases.close()
+        _releases.clear()
+        _pauses.clear()
 
 
 def labels_from(settings: Item2VecSettings) -> LabelFilter:
@@ -285,7 +317,7 @@ def labels_from(settings: Item2VecSettings) -> LabelFilter:
 
 def neighbours_from(
     settings: Item2VecSettings,
-    catalog: Catalog | SongSearch | None = None,
+    catalog: Catalog | SongSearch | ReleaseCatalog | None = None,
     finders: Sequence[SeedFinder] | None = None,
 ) -> Neighbours:
     """The local index when there is one, else the database. Seed finders other than
@@ -301,12 +333,17 @@ def neighbours_from(
     if isinstance(catalog, SongSearch) and settings.apple_search_neighbours > 0:
         path = cache_path(folder, catalog.storefront)
         search = _apple_search(path, catalog)
+    releases = None
+    if isinstance(catalog, ReleaseCatalog) and settings.apple_release_budget_s > 0:
+        path = release_cache_path(folder, catalog.storefront)
+        releases = _apple_releases(path, catalog, settings.apple_release_budget_s)
     return LocalNeighbours(
         _load_index(folder, unmatched=search is not None),
         finders=DEFAULT_FINDERS if finders is None else finders,
         search=search,
         search_neighbours=settings.apple_search_neighbours,
         personal=personal_from(settings),
+        releases=releases,
     )
 
 

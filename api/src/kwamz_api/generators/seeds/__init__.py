@@ -17,6 +17,7 @@ from uuid import UUID
 import numpy as np
 import psycopg
 
+from kwamz_api.generators.apple_release import AppleReleases
 from kwamz_api.generators.lookups import artist_mbid_by_name
 from kwamz_core.personal import PersonalPlaylists
 from kwamz_core.radio import SeedStrategy
@@ -54,6 +55,7 @@ class SeedContext:
     fallbacks: Fallbacks
     user_id: UUID | None = None  # whose radio it is
     personal: Personal | None = None
+    releases: AppleReleases | None = None  # Apple Music, for the same-release stand-in
     _artist_mbid: UUID | None = field(default=None, init=False)
     _artist_looked_up: bool = field(default=False, init=False)
     _named_rows: Rows | None = field(default=None, init=False)
@@ -153,12 +155,13 @@ def find_seed(ctx: SeedContext, finders: Sequence[SeedFinder]) -> FoundSeed | No
 
 
 def _default_finders() -> tuple[SeedFinder, ...]:
-    from kwamz_api.generators.seeds import artist, by_name, genre, known, personal
+    from kwamz_api.generators.seeds import artist, by_name, genre, known, personal, release
 
     return (
         known.in_index,
         by_name.in_index,
         personal.playlist_stand_in,
+        release.same_release,
         artist.same_artist,
         artist.similar_artists,
         artist.artists_sharing_tags,

@@ -598,7 +598,8 @@
           "fallback_artist",
           "fallback_similar_artist",
           "fallback_genre",
-          "fallback_personal"
+          "fallback_personal",
+          "fallback_release"
         ],
         "type": "string"
       },

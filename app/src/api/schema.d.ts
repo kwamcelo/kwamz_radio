@@ -506,7 +506,7 @@ export interface components {
             songs: components["schemas"]["Song"][];
         };
         /** @enum {string} */
-        SeedStrategy: "direct" | "fallback_artist" | "fallback_similar_artist" | "fallback_genre" | "fallback_personal";
+        SeedStrategy: "direct" | "fallback_artist" | "fallback_similar_artist" | "fallback_genre" | "fallback_personal" | "fallback_release";
         /** Song */
         Song: {
             /** Apple Id */
