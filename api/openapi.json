@@ -86,6 +86,19 @@
             "minimum": 1.0,
             "title": "Songs Per Radio",
             "type": "integer"
+          },
+          "tester_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A tester's check (from POST /dev/radio-checks/testers): always the same two methods, 10 songs each, made without the owner's playlists, likes or bans; songs_per_radio is ignored.",
+            "title": "Tester Id"
           }
         },
         "required": [
@@ -694,6 +707,49 @@
         "format": "uuid",
         "type": "string"
       },
+      "Tester": {
+        "properties": {
+          "id": {
+            "description": "The tester's random ID; their checks carry it, not the name.",
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id"
+        ],
+        "title": "Tester",
+        "type": "object"
+      },
+      "TesterConsent": {
+        "description": "A tester accepted the consent text. The name is kept only in the consent file.",
+        "properties": {
+          "consent_text": {
+            "description": "The text the tester accepted; its SHA-256 is saved with the consent.",
+            "minLength": 1,
+            "title": "Consent Text",
+            "type": "string"
+          },
+          "first_name": {
+            "minLength": 1,
+            "title": "First Name",
+            "type": "string"
+          },
+          "last_name": {
+            "minLength": 1,
+            "title": "Last Name",
+            "type": "string"
+          }
+        },
+        "required": [
+          "first_name",
+          "last_name",
+          "consent_text"
+        ],
+        "title": "TesterConsent",
+        "type": "object"
+      },
       "ValidationError": {
         "properties": {
           "ctx": {
@@ -843,7 +899,7 @@
     },
     "/dev/radio-checks": {
       "post": {
-        "description": "One blind radio per method from this seed. Radios that can't find enough songs\ncome back short (`short_by`), never topped up.",
+        "description": "One blind radio per method from this seed. Radios that can't find enough songs\ncome back short (`short_by`), never topped up. With `tester_id`, a tester's check.",
         "operationId": "create_radio_check",
         "requestBody": {
           "content": {
@@ -883,6 +939,53 @@
           }
         ],
         "summary": "Create Radio Check",
+        "tags": [
+          "dev"
+        ]
+      }
+    },
+    "/dev/radio-checks/testers": {
+      "post": {
+        "description": "A tester accepted the consent text: their name is saved with it, only in the\nconsent file, and they get a random ID for their checks. Refused (409) when tester\nchecks can't be made here, before anything is saved.",
+        "operationId": "add_tester",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/TesterConsent"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Tester"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "security": [
+          {
+            "HTTPBearer": []
+          }
+        ],
+        "summary": "Add Tester",
         "tags": [
           "dev"
         ]

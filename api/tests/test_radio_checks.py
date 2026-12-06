@@ -1,7 +1,8 @@
 """Dev radio checks: blind radios per method, one vote per song, results in a local file."""
 
+import hashlib
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
@@ -345,3 +346,166 @@ def test_the_check_methods_and_their_finders() -> None:
     assert is_seed_itself(known.in_index) and is_seed_itself(by_name.in_index)
     assert {f for f in DEFAULT_FINDERS if not is_seed_itself(f)} == set(STAND_IN_FINDERS)
     assert set(STAND_IN_FINDERS) == set(stand_in_personal.FINDERS)
+
+
+CONSENT = "You agree to score some radios."
+
+
+def add_tester(client: TestClient, user: User, first: str = "Ada", last: str = "Lovelace") -> str:
+    response = client.post(
+        "/dev/radio-checks/testers",
+        json={"first_name": first, "last_name": last, "consent_text": CONSENT},
+        headers=user.headers,
+    )
+    assert response.status_code == 201, response.text
+    return response.json()["id"]
+
+
+def create_for_tester(client: TestClient, user: User, seed: SongId, tester: str) -> Any:
+    return client.post(
+        "/dev/radio-checks",
+        json={"seed_song_id": str(seed), "tester_id": tester},
+        headers=user.headers,
+    )
+
+
+class Recording(FakeGenerator):
+    """A fake generator that remembers who each radio was made for and what it left out."""
+
+    def __init__(self, pool: list[SongId]) -> None:
+        super().__init__(pool=pool)
+        self.asked: list[tuple[UUID, frozenset[SongId]]] = []
+
+    def generate(
+        self, user_id: UUID, seed: Song, n: int = 20, exclude: frozenset[SongId] = frozenset()
+    ) -> RadioResult:
+        self.asked.append((user_id, exclude))
+        return super().generate(user_id, seed, n, exclude)
+
+
+def service_for_testers(folder: Path, gens: Mapping[str, RadioGenerator]) -> RadioChecks:
+    return RadioChecks(
+        folder,
+        GeneratorDeps(pool=None, catalog=None),  # type: ignore[arg-type]
+        {name: RadioMethod(name, "test", lambda _d, g=g: g) for name, g in gens.items()},
+        shuffle=lambda _names: None,
+    )
+
+
+def test_a_testers_name_is_only_in_the_consent_file(
+    checks_client: Callable[..., TestClient], user: User, catalog: list[SongId], folder: Path
+) -> None:
+    seed, *songs = catalog
+    client = checks_client(baseline=songs[0:15], baseline_labels=songs[5:20], other=songs[0:3])
+
+    tester = add_tester(client, user, " Ada ", "Lovelace")
+    response = create_for_tester(client, user, seed, tester)
+
+    assert response.status_code == 201, response.text
+    check = response.json()
+    assert "Ada" not in response.text and "Lovelace" not in response.text
+    assert tester not in response.text
+    lines = (folder / "consent.jsonl").read_text().splitlines()
+    [consent] = [json.loads(line) for line in lines]
+    assert consent["tester"] == tester
+    assert (consent["first_name"], consent["last_name"]) == ("Ada", "Lovelace")
+    assert consent["consent_sha256"] == hashlib.sha256(CONSENT.encode()).hexdigest()
+    assert consent["consented_at"]
+    files = [p for p in folder.iterdir() if p.name != "consent.jsonl"]
+    assert [p.name for p in files] == [f"{check['id']}.json"]
+    text = files[0].read_text()
+    assert "Ada" not in text and "Lovelace" not in text
+    record = json.loads(text)
+    assert record["tester"] == tester
+    # Always the same two methods, 10 new songs each; never the owner's other methods.
+    assert [r["method"] for r in record["radios"]] == ["baseline", "baseline_labels"]
+    assert record["songs_per_radio"] == check["songs_per_radio"] == 10
+    assert [len(r["tracks"]) for r in check["radios"]] == [10, 10]
+    assert [r["label"] for r in check["radios"]] == ["Radio 1", "Radio 2"]
+
+
+def test_testers_radios_ignore_the_owners_bans_and_are_made_as_the_tester(
+    make_client: Callable[..., TestClient], user: User, catalog: list[SongId], folder: Path
+) -> None:
+    seed, *songs = catalog
+    gens = {"baseline": Recording(songs[0:12]), "baseline_labels": Recording(songs[0:12])}
+    client = make_client(radio_checks_service=service_for_testers(folder, gens))
+    assert client.put(f"/bans/{songs[0]}", headers=user.headers).status_code == 204
+    tester = add_tester(client, user)
+
+    check = create_for_tester(client, user, seed, tester).json()
+
+    assert ids(check["radios"][0])[0] == str(songs[0])  # the owner's ban doesn't apply
+    for gen in gens.values():
+        assert gen.asked == [(UUID(tester), frozenset({seed}))]
+
+
+def test_a_tester_check_needs_a_consent_on_file(
+    checks_client: Callable[..., TestClient], user: User, catalog: list[SongId], folder: Path
+) -> None:
+    seed, *songs = catalog
+    client = checks_client(baseline=songs[0:3], baseline_labels=songs[0:3])
+
+    response = create_for_tester(client, user, seed, str(uuid4()))
+
+    assert response.status_code == 404
+    assert not folder.exists()
+
+
+def test_a_tester_needs_both_names(
+    checks_client: Callable[..., TestClient], user: User, catalog: list[SongId], folder: Path
+) -> None:
+    client = checks_client(baseline=catalog[1:3], baseline_labels=catalog[1:3])
+
+    response = client.post(
+        "/dev/radio-checks/testers",
+        json={"first_name": "Ada", "last_name": "  ", "consent_text": CONSENT},
+        headers=user.headers,
+    )
+    wrong_type = client.post(
+        "/dev/radio-checks/testers",
+        json={"first_name": ["Ada"], "last_name": "Lovelace"},
+        headers=user.headers,
+    )
+
+    assert response.status_code == wrong_type.status_code == 422
+    assert response.json() == {"detail": "Missing or invalid: last_name."}
+    # the error names the fields but never repeats what was sent
+    assert wrong_type.json() == {"detail": "Missing or invalid: consent_text, first_name."}
+    assert "Ada" not in response.text + wrong_type.text
+    assert "Lovelace" not in wrong_type.text
+    assert not folder.exists()
+
+
+def test_a_damaged_consent_line_is_skipped(
+    checks_client: Callable[..., TestClient], user: User, catalog: list[SongId], folder: Path
+) -> None:
+    seed, *songs = catalog
+    client = checks_client(baseline=songs[0:3], baseline_labels=songs[0:3])
+    folder.mkdir(parents=True)
+    (folder / "consent.jsonl").write_text('{"tester": "cut off\n[1, 2]\n{"other": 1}\n\n')
+    tester = add_tester(client, user)
+
+    response = create_for_tester(client, user, seed, tester)
+    unknown = create_for_tester(client, user, seed, str(uuid4()))
+
+    assert response.status_code == 201, response.text
+    assert unknown.status_code == 404
+
+
+def test_without_the_label_method_no_tester_check_is_started(
+    checks_client: Callable[..., TestClient], user: User, catalog: list[SongId], folder: Path
+) -> None:
+    seed, *songs = catalog
+    client = checks_client(baseline=songs[0:3])
+
+    consent = client.post(
+        "/dev/radio-checks/testers",
+        json={"first_name": "Ada", "last_name": "Lovelace", "consent_text": CONSENT},
+        headers=user.headers,
+    )
+    check = create_for_tester(client, user, seed, str(uuid4()))
+
+    assert consent.status_code == check.status_code == 409
+    assert "ITEM2VEC_LABELS_PATH" in consent.json()["detail"]
+    assert not folder.exists()  # nothing saved, not even the name

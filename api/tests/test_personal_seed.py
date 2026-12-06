@@ -348,3 +348,40 @@ def test_radio_check_uses_the_layer_for_the_owner_only(
 
     assert strategy(other) != "fallback_personal"
     assert strategy(owner) == "fallback_personal"
+
+
+def test_a_tester_check_on_the_owners_login_never_uses_the_owners_playlists(
+    world: World,
+    pool: ConnectionPool,
+    make_client: Callable[..., TestClient],
+    new_user: Callable[[], User],
+    tmp_path: Path,
+) -> None:
+    p = Playlists(world)
+    owner = new_user()
+    neighbours = local(world, Personal(owner.id, p.playlists, 6, 0.5), "i2v-t")
+
+    def build(deps: GeneratorDeps) -> RadioGenerator:
+        return Item2VecGenerator(deps, fill=NoFill(), neighbours=neighbours)
+
+    checks = tmp_path / "checks"
+    service = RadioChecks(
+        checks,
+        GeneratorDeps(pool=pool, catalog=None),
+        {name: RadioMethod(name, "test", build) for name in ("baseline", "baseline_labels")},
+    )
+    client = make_client(radio_checks_service=service)
+    consent = {"first_name": "Ada", "last_name": "Lovelace", "consent_text": "ok"}
+    tester = client.post("/dev/radio-checks/testers", json=consent, headers=owner.headers)
+
+    def strategies(**body: str) -> list[str]:
+        body = {"seed_song_id": str(p.seed.id), **body}
+        response = client.post("/dev/radio-checks", json=body, headers=owner.headers)
+        assert response.status_code == 201, response.text
+        record = json.loads((checks / f"{response.json()['id']}.json").read_text())
+        return [r["seed_strategy"] for r in record["radios"]]
+
+    # Same login, same seed: the owner's own check uses the playlists, the tester's not.
+    assert strategies() == ["fallback_personal", "fallback_personal"]
+    testers = strategies(tester_id=tester.json()["id"])
+    assert len(testers) == 2 and "fallback_personal" not in testers
