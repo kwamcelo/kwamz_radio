@@ -198,6 +198,62 @@ def _same_artists(a: frozenset[str], b: frozenset[str]) -> bool:
     return bool(a) and (a <= b or b <= a)
 
 
+class NameTable:
+    """Model songs by title + artist: names.parquet (sorted title hashes -> rows, ~140 MB
+    for 11 M songs) plus the items' title and artist columns to confirm a hit.
+
+    A names.parquet made from another item count is stale and ignored with a warning:
+    then `available` is False and nothing is found by name."""
+
+    def __init__(self, names: pa.Table | None, items: pa.Table) -> None:
+        self._items = items.select(["title", "artist"])
+        self._names: tuple[npt.NDArray[np.int64], npt.NDArray[np.int32]] | None = None
+        if names is not None and _made_from(
+            names, items.num_rows, NAMES_FILE, "songs won't be found by name"
+        ):
+            self._names = (names["title"].to_numpy(), names["row"].to_numpy())
+
+    @classmethod
+    def load(cls, folder: Path, items: pa.Table | None = None) -> "NameTable":
+        """From an index folder; `items` (with title and artist) when already read."""
+        if items is None:
+            items = pq.read_table(folder / ITEMS_FILE, columns=["title", "artist"])
+        return cls(_read_optional(folder / NAMES_FILE, NAMES_SCHEMA), items)
+
+    @property
+    def available(self) -> bool:
+        return self._names is not None
+
+    def rows(self, title: str, artist: str) -> Rows:
+        """Every row with this title (normalised as the song resolver does) and an artist
+        credit naming the same artists, or all of one's among the other's ("A" and
+        "A & B", never "X" and "STS x RJD2"). Empty for a title that normalises to
+        nothing, or when names.parquet is missing or stale."""
+        wanted = normalize(title)
+        artists = credited_names(artist)
+        if self._names is None or not wanted or not artists:
+            return np.empty(0, dtype=np.int64)
+        hashes, rows = self._names
+        key = _hash(wanted)
+        start = np.searchsorted(hashes, key, side="left")
+        end = np.searchsorted(hashes, key, side="right")
+        candidates = rows[start:end].astype(np.int64)
+        if len(candidates) == 0:
+            return candidates
+        taken = self._items.take(pa.array(candidates))
+        keep = [
+            row
+            for row, t, a in zip(
+                candidates.tolist(),
+                taken["title"].to_pylist(),
+                taken["artist"].to_pylist(),
+                strict=True,
+            )
+            if normalize(t or "") == wanted and _same_artists(credited_names(a), artists)
+        ]
+        return np.asarray(sorted(keep), dtype=np.int64)
+
+
 class SongIndex:
     """Loaded once per process. Lookups scan Arrow columns (tens of milliseconds over
     millions of rows), which is fine at a few per radio and needs no extra memory.
@@ -222,13 +278,8 @@ class SongIndex:
         )
         self._unit = _unit_rows(np.asarray(vectors[self._playable], dtype=np.float32))
         self._artist_lower: pa.ChunkedArray | None = None
-        # Sorted title hashes and their rows (~140 MB for 11 M songs); None for an index
-        # built before names.parquet.
-        self._names: tuple[npt.NDArray[np.int64], npt.NDArray[np.int32]] | None = None
-        if names is not None and _made_from(
-            names, items.num_rows, NAMES_FILE, "seeds won't be found by name"
-        ):
-            self._names = (names["title"].to_numpy(), names["row"].to_numpy())
+        # Finds nothing for an index built before names.parquet.
+        self._names = NameTable(names, items)
         # Distinct listeners per row (-1 = unknown), ~45 MB; None without the file.
         self._listeners: npt.NDArray[np.int32] | None = None
         if listeners is not None and _made_from(
@@ -323,33 +374,8 @@ class SongIndex:
         return np.flatnonzero(mask)
 
     def rows_named(self, title: str, artist: str) -> Rows:
-        """Every model song with this title (normalised as the song resolver does) and an
-        artist credit naming the same artists, or all of one's among the other's ("A" and
-        "A & B", never "X" and "STS x RJD2"). Empty for a title that normalises to
-        nothing, or without names.parquet."""
-        wanted = normalize(title)
-        artists = credited_names(artist)
-        if self._names is None or not wanted or not artists:
-            return np.empty(0, dtype=np.int64)
-        hashes, rows = self._names
-        key = _hash(wanted)
-        start = np.searchsorted(hashes, key, side="left")
-        end = np.searchsorted(hashes, key, side="right")
-        candidates = rows[start:end].astype(np.int64)
-        if len(candidates) == 0:
-            return candidates
-        taken = self._items.select(["title", "artist"]).take(pa.array(candidates))
-        keep = [
-            row
-            for row, t, a in zip(
-                candidates.tolist(),
-                taken["title"].to_pylist(),
-                taken["artist"].to_pylist(),
-                strict=True,
-            )
-            if normalize(t or "") == wanted and _same_artists(credited_names(a), artists)
-        ]
-        return np.asarray(sorted(keep), dtype=np.int64)
+        """Every model song with this title and artists (`NameTable.rows`)."""
+        return self._names.rows(title, artist)
 
     def artist_rows(self, *, artist_mbid: str | None = None, artist: str | None = None) -> Rows:
         """Every model song by this artist: by MBID when known, else by credited name."""

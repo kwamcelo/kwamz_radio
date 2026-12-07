@@ -18,7 +18,7 @@ from typing import Any
 from gensim.models import KeyedVectors, Word2Vec
 
 from kwamz_core.embeddings import EMBEDDING_DIM
-from kwamz_ml.item2vec.corpus import SessionCorpus
+from kwamz_ml.item2vec.corpus import DEFAULT_CURATED_WEIGHT, SessionCorpus
 
 log = logging.getLogger(__name__)
 
@@ -55,8 +55,31 @@ class TrainedModel:
     meta: dict[str, Any]
 
 
-def default_version(now: datetime | None = None) -> str:
-    return f"item2vec-{(now or datetime.now(UTC)):%Y-%m-%d}"
+def default_version(now: datetime | None = None, corpus: SessionCorpus | None = None) -> str:
+    """ "item2vec-<day>", plus "_mixes" with curated sessions ("_mixes-w3" when they don't
+    count the default twice). Not "+": the API appends "+labels", "+replays"... to the
+    model version, and the app splits it on "+"."""
+    return f"item2vec-{(now or datetime.now(UTC)):%Y-%m-%d}" + curated_suffix(corpus)
+
+
+def curated_suffix(corpus: SessionCorpus | None) -> str:
+    if corpus is None or not corpus.curated_files:
+        return ""
+    if corpus.curated_weight == DEFAULT_CURATED_WEIGHT:
+        return "_mixes"
+    return f"_mixes-w{corpus.curated_weight:g}"
+
+
+def curated_sources(corpus: SessionCorpus) -> list[dict[str, Any]]:
+    """Each curated folder with its source and licence (from its report.json), so a
+    model records what it owes attribution to."""
+    sources: list[dict[str, Any]] = []
+    for root in corpus.curated_roots:
+        report_path = root / "report.json"
+        report = json.loads(report_path.read_text()) if report_path.exists() else {}
+        sources.append({"path": str(root.resolve()), "source": report.get("source"),
+                        "licence": report.get("licence")})  # fmt: skip
+    return sources
 
 
 def train(corpus: SessionCorpus, params: TrainParams, version: str) -> TrainedModel:
@@ -84,6 +107,11 @@ def train(corpus: SessionCorpus, params: TrainParams, version: str) -> TrainedMo
         "window": {
             "start": corpus.window.start.isoformat() if corpus.window.start else None,
             "end": corpus.window.end.isoformat() if corpus.window.end else None,
+        },
+        "curated": {
+            "files": len(corpus.curated_files),
+            "weight": corpus.curated_weight if corpus.curated_files else None,
+            "sources": curated_sources(corpus),
         },
         "stats": {
             "files": len(corpus.files),

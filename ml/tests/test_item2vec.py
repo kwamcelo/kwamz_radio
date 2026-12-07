@@ -127,6 +127,66 @@ def test_multiple_sources_and_single_track_sessions(tmp_path: Path) -> None:
     assert sorted(SessionCorpus([lb, exports])) == [["a", "b"], ["c", "d"]]
 
 
+def test_curated_sessions_count_curated_weight_times(tmp_path: Path) -> None:
+    old = datetime(1999, 1, 1, tzinfo=UTC)
+    lb = write_sessions(tmp_path / "lb", [(datetime(2025, 1, 1, tzinfo=UTC), ["a", "b"])])
+    mixes = write_sessions(
+        tmp_path / "mixes", [(old, ["m", "n"]), (old, ["o", "p"]), (old, ["single"])]
+    )
+    window = Window(start=datetime(2024, 1, 1, tzinfo=UTC))  # mixes ignore the window
+
+    twice = SessionCorpus([lb], window, curated=[mixes])
+    assert twice.curated_weight == 2.0  # the default
+    assert sorted(twice) == [["a", "b"], ["m", "n"], ["m", "n"], ["o", "p"], ["o", "p"]]
+    assert list(twice) == list(twice)  # the same every epoch
+
+    one_and_a_half = list(SessionCorpus([lb], curated=[mixes], curated_weight=1.5))
+    assert sorted(one_and_a_half) == [["a", "b"], ["m", "n"], ["o", "p"], ["o", "p"]]
+    assert sorted(SessionCorpus([lb], curated=[mixes], curated_weight=1)) == [
+        ["a", "b"], ["m", "n"], ["o", "p"]]  # fmt: skip
+    with pytest.raises(ValueError, match="positive"):
+        SessionCorpus([lb], curated=[mixes], curated_weight=0)
+
+
+def test_curated_copies_are_spread_through_the_corpus(tmp_path: Path) -> None:
+    lb = tmp_path / "lb"
+    for month in range(1, 5):  # four listening files
+        write_sessions(lb, [(datetime(2025, month, 1, tzinfo=UTC), [f"l{month}", "x"])])
+    old = datetime(1999, 1, 1, tzinfo=UTC)
+    mixes = write_sessions(tmp_path / "mixes", [(old, ["m", "n"]), (old, ["o", "p"])])
+    order = [s[0] for s in SessionCorpus([lb], curated=[mixes], curated_weight=2)]
+    # A slice of mixes after each listening file; a session's copies a whole pass apart.
+    assert order == ["l1", "m", "l2", "o", "l3", "m", "l4", "o"]
+
+
+def test_curated_sessions_are_recorded_in_the_version_and_meta(tmp_path: Path) -> None:
+    from kwamz_ml.item2vec.train import default_version
+
+    day = datetime(2026, 12, 7, tzinfo=UTC)
+    lb = write_sessions(tmp_path / "lb", clustered_sessions(count=30))
+    mixes = write_sessions(tmp_path / "mixes", [(day, [mbid(0, 0), mbid(0, 1)])])
+    assert default_version(day, SessionCorpus([lb])) == "item2vec-2026-12-07"
+    assert default_version(day, SessionCorpus([lb], curated=[mixes])) == (
+        "item2vec-2026-12-07_mixes"
+    )
+    corpus = SessionCorpus([lb], curated=[mixes], curated_weight=3)
+    assert default_version(day, corpus) == "item2vec-2026-12-07_mixes-w3"
+    (mixes / "report.json").write_text(
+        json.dumps({"source": "MixesDB", "licence": "CC BY-SA 3.0 US"})
+    )
+    trained = train(corpus, FAST, "x")
+    assert trained.meta["curated"] == {
+        "files": 1,
+        "weight": 3.0,
+        "sources": [
+            {"path": str(mixes.resolve()), "source": "MixesDB", "licence": "CC BY-SA 3.0 US"}
+        ],
+    }
+    assert trained.meta["stats"]["sessions"] == 30 + 3
+    assert train(SessionCorpus([lb]), FAST, "y").meta["curated"] == {
+        "files": 0, "weight": None, "sources": []}  # fmt: skip
+
+
 # --- training --------------------------------------------------------------------------
 
 
@@ -324,3 +384,15 @@ def test_cli_trains_saves_and_publishes(
     with psycopg.connect(db_url) as conn:
         assert active_model(conn) == version
     main(["publish", str(models / version)])  # publishing again is safe
+
+
+def test_cli_trains_with_curated_sessions(lb_out: Path, tmp_path: Path) -> None:
+    mixes = write_sessions(tmp_path / "mixes", [(datetime(2025, 5, 23, tzinfo=UTC),
+                                                 [mbid(0, 0), mbid(1, 0)])])  # fmt: skip
+    models = tmp_path / "models"
+    main(["train", str(lb_out), "--curated", str(mixes), "--curated-weight", "1.5",
+          "--models-dir", str(models), "--min-count", "1", "--epochs", "1",
+          "--workers", "1"])  # fmt: skip
+    (folder,) = models.iterdir()
+    assert folder.name.endswith("_mixes-w1.5")
+    assert json.loads((folder / "meta.json").read_text())["curated"]["weight"] == 1.5

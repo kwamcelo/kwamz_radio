@@ -8,6 +8,14 @@ Reads the sessions Parquet written by B1 (`kwamz_pipeline.listenbrainz.sessions`
 Any other source (e.g. imported exports) can join by writing the same columns under the
 same layout. Files are read one at a time, so memory is bounded by the largest file, and
 the corpus can be iterated again for every training epoch.
+
+Curated sessions (DJ mix tracklists, `kwamz_pipeline.mixesdb`) use the same layout but
+count `curated_weight` times as much: Word2Vec has no per-sentence weight, so each one is
+repeated (2.0 = twice; 1.5 = once, plus every other one a second time). The copies are
+spread through the corpus, a slice after each listening file, and a session's copies a
+whole pass of curated sessions apart, so no stretch of training sees only mixes and no
+session is trained on twice in a row. They ignore the window (a mix's date isn't
+listening history) and are held in memory (small next to the listening sessions).
 """
 
 import re
@@ -84,16 +92,56 @@ def read_sessions(path: Path, window: Window = Window()) -> list[list[str]]:
     return sessions
 
 
+DEFAULT_CURATED_WEIGHT = 2.0
+
+
 class SessionCorpus:
     """Re-iterable corpus for gensim. Sessions shorter than 2 tracks carry no
-    co-occurrence and are skipped."""
+    co-occurrence and are skipped. Every pass yields the same sessions in the same order
+    (gensim counts them once, then trains on them each epoch)."""
 
-    def __init__(self, roots: Sequence[Path], window: Window = Window()) -> None:
+    def __init__(
+        self,
+        roots: Sequence[Path],
+        window: Window = Window(),
+        *,
+        curated: Sequence[Path] = (),
+        curated_weight: float = DEFAULT_CURATED_WEIGHT,
+    ) -> None:
+        if curated and curated_weight <= 0:
+            raise ValueError("curated_weight must be positive")
         self.files = session_files(roots, window)
         self.window = window
+        self.curated_roots = list(curated)
+        self.curated_files = session_files(curated) if curated else []
+        self.curated_weight = curated_weight
+        self._curated: list[list[str]] | None = None
+
+    def curated_stream(self) -> list[list[str]]:
+        """Every curated session `curated_weight` times: whole passes over them, then
+        the fractional part spread evenly over one more."""
+        if self._curated is None:
+            sessions = [
+                s for path in self.curated_files for s in read_sessions(path) if len(s) >= 2
+            ]
+            whole = int(self.curated_weight + 1e-9)
+            stream = [s for _ in range(whole) for s in sessions]
+            owed, part = 0.0, self.curated_weight - whole
+            if part > 1e-9:
+                for session in sessions:
+                    owed += part
+                    if owed >= 1 - 1e-9:
+                        owed -= 1
+                        stream.append(session)
+            self._curated = stream
+        return self._curated
 
     def __iter__(self) -> Iterator[list[str]]:
-        for path in self.files:
-            for session in read_sessions(path, self.window):
-                if len(session) >= 2:
-                    yield session
+        curated = self.curated_stream() if self.curated_files else []
+        slices = max(len(self.files), 1)
+        for i in range(slices):
+            if i < len(self.files):
+                for session in read_sessions(self.files[i], self.window):
+                    if len(session) >= 2:
+                        yield session
+            yield from curated[len(curated) * i // slices : len(curated) * (i + 1) // slices]

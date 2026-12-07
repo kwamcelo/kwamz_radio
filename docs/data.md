@@ -159,6 +159,33 @@ uv run python -m kwamz_pipeline.discogs styles data/discogs/20261201 \
 - A record is a master (all editions, with the master's styles) or a release without one. Only main-artist credits count, once per MusicBrainz artist.
 - Rebuild it after changing `kwamz_core.discogs.BROAD_STYLES`.
 
+## MixesDB tracklists
+
+`kwamz_pipeline.mixesdb` turns DJ mix tracklists from [MixesDB](https://www.mixesdb.com) into curated sessions for item2vec.
+
+**Licence and attribution.** MixesDB tracklists are [CC BY-SA 3.0 US](https://creativecommons.org/licenses/by-sa/3.0/us/). Copying them is fine, but anything we share that is built from them must (1) credit the source ("Tracklists from MixesDB"), name the licence and link to it and to the source pages (`tracklists.parquet` keeps each mix's `url` for this), and (2) be shared under the same or a compatible licence (share-alike). This covers the tracklists, matches and sessions, and a model trained on them may count as derived data too: keep `_mixes` models private until that is settled, or publish them under CC BY-SA with the credit. `report.json` and the model's `meta.json` record the source, licence and curated folders.
+
+```bash
+uv run python -m kwamz_pipeline.mixesdb pages                    # sitemap -> data/mixesdb/pages.parquet
+uv run python -m kwamz_pipeline.mixesdb fetch --only-artists "Prospa,Odeal" [--limit N]
+uv run python -m kwamz_pipeline.mixesdb parse                    # -> data/mixesdb/<today>/tracklists.parquet
+uv run python -m kwamz_pipeline.mixesdb match data/mixesdb/<today> \
+  --index data/item2vec-index/<version> --seeds "Prospa,Odeal"   # matches, sessions/, report.json
+uv run python -m kwamz_ml.item2vec train data/listenbrainz/spark \
+  --curated data/mixesdb/latest [--curated-weight 2]              # version item2vec-<today>_mixes
+```
+
+- **Politeness:** robots.txt is read at the start of every run and again daily, and every URL is checked against it (wildcards included; the rules of every group for our User-Agent, else every `*` group, are merged). One request at a time, starting 4 s (`Crawl-delay`) after the last response ended; `/*?action=` (so the API), `/*?title=`, `/*?*oldid=`, `/db/`, `/tools/`, `/sitemap.txt` and a few `/w/Category:` pages are off limits; named bots and `wget` are refused entirely. Only `https://www.mixesdb.com` is asked (other hosts in the sitemap or in redirects are refused). The User-Agent is fully generic (`music-tracklist-research/0.1 (non-commercial)`). One fetch per computer: `pages` and `fetch` hold `~/Library/Caches/music-tracklists-mixesdb.lock`, whatever cache they use.
+- **Errors:** network errors and 429 back off (30 s doubling to 10 min; a Retry-After, in seconds or as a date, is waited out in full). 5xx and 408 get 6 tries per page; a page that fails in 3 runs, or redirects in a loop or off the site, is known-bad (`failed.json`) and skipped. 401/403 or a robots.txt refusal stop the crawl for good (`CRAWL_STOPPED`). Other 4xx are recorded as missing.
+- **Pages:** mix pages come from the sitemap index (`/sitemap/sitemap-index-mixesdb.xml`, ~460,000 mixes): titles starting with a date ("2025-05-23 - Prospa @ …"). `fetch --only-artists` takes mixes whose title names an artist, plus the first page of the artist's category (later pages need `?title=`). `--categories "R&B,Hip Hop" --since 2019` adds those categories' mixes.
+- **Cache:** `data/mixesdb/` in the repo root, wherever the command runs from. Every answer is kept gzipped in `pages/` (4xx as a marker), synced and renamed into place, so reruns never fetch a page twice and a killed fetch just resumes; a file that won't decompress is fetched again.
+- **Full crawl:** `fetch --all` takes every mix page, newest first, so recent music arrives early: ~21 days of awake time. In this mode network errors and 429 never give up (a laptop waking from sleep just carries on). It writes `CRAWL_DONE` once every page is cached or known-bad, and doesn't start while `CRAWL_DONE` or `CRAWL_STOPPED` exists. `status` shows progress. New mixes need `pages --refresh` first.
+- **launchd:** `pipeline/scripts/mixesdb-launchd.sh install` (also `status`, `uninstall`, `plist`) loads two LaunchAgents running from the main checkout with `uv run --frozen`: the crawl (at login, restarted after a crash, stopped for good once it exits cleanly, low priority, logs to `data/mixesdb/crawl.log`) and a weekly `update` (Sundays 05:00 or the next wake). `install` refuses while `CRAWL_STOPPED` exists or before the module is on `main`.
+- **update:** parses and matches what's cached so far, against the **newest** index folder (`data/item2vec-index/item2vec-*`, by name), into `data/mixesdb/<day>` (built under a temporary name, then renamed), links it as `data/mixesdb/latest` and keeps the last 3 days' folders.
+- **parse:** each line under "Tracklist" loses its cue time and label and is split at the first " - " into artist and title; remixes stay as written. Unknown tracks ("?", "ID") are skipped but keep their position. Columns: `mix_id` (page id), `mix_title`, `url`, `date` (as written, e.g. `2003-XX-XX`), `position`, `artist`, `title`.
+- **match:** a track matches a model song like a seed found by name (core's `NameTable`: same normalised title, same artists), the most-listened recording when several do; "(Original Mix)" / "(Extended Mix)" fall back to the plain title. Only songs already in the model can match, and a stale names.parquet is refused. Mixes with 2+ matches become sessions in the listening sessions' layout (`user_hash` `mixesdb`, `session_id` `mixesdb:<page id>`, dated by the mix). `report.json` has the match rate and, per seed artist, its tracks, match rate and the model songs sharing a mix with it.
+- **Training:** `--curated` folders count `--curated-weight` times (default 2: each mix is repeated, since Word2Vec has no per-session weight; 1.5 repeats every other one) and ignore `--start/--end`. The copies are spread through the corpus (a slice after each listening file, a mix's copies a whole pass apart). The version gets `_mixes` (`_mixes-w3` for another weight; not `+`, which the API uses for its own suffixes) and `meta.json` records the weight, folders, source and licence. Only public tracklists go in `--curated`, never personal playlists or exports.
+
 ## Export imports
 
 `kwamz_pipeline.imports` turns listening-history exports into the same sessions Parquet as B1:
