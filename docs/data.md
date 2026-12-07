@@ -140,6 +140,25 @@ uv run python -m kwamz_pipeline.musicbrainz tags data/musicbrainz/<dump>   # ~1 
 
 `tags` writes `artist_tags.parquet` (~10 MB: artist MBID, name, whether the name is unique in MusicBrainz, tag, votes, whether the tag is on MusicBrainz's genre list) next to the archives. Point `ITEM2VEC_LABELS_PATH` at it.
 
+### Discogs styles
+
+The label filter's [Discogs backup](radio.md#label-filter) reads styles from the monthly Discogs dump (CC0, no credit needed; releases ~10.6 GB, masters ~0.6 GB), joined to MusicBrainz artists by their links to Discogs artist pages in the core dump:
+
+```bash
+mkdir -p data/discogs/20261201 && cd data/discogs/20261201   # the dump's date
+for f in releases masters; do
+  curl -L -o "discogs_20261201_$f.xml.gz" \
+    "https://data.discogs.com/?download=data%2F2026%2Fdiscogs_20261201_$f.xml.gz"
+done   # check them against discogs_20261201_CHECKSUM.txt
+cd -
+uv run python -m kwamz_pipeline.discogs styles data/discogs/20261201 \
+  --musicbrainz data/musicbrainz/<dump>   # ~27 min, ~4 GB temporary
+```
+
+- `styles` writes `artist_styles.parquet` (~31 MB: artist MBID, MusicBrainz name and whether it's unique, style, records with it, records with any style, records with a style that isn't broad) next to the dumps, via a temporary file renamed into place. Point `ITEM2VEC_LABELS_DISCOGS_PATH` at it.
+- A record is a master (all editions, with the master's styles) or a release without one. Only main-artist credits count, once per MusicBrainz artist.
+- Rebuild it after changing `kwamz_core.discogs.BROAD_STYLES`.
+
 ## Export imports
 
 `kwamz_pipeline.imports` turns listening-history exports into the same sessions Parquet as B1:

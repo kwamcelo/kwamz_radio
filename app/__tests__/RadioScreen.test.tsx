@@ -54,6 +54,13 @@ test("a radio filtered by MusicBrainz genre tags credits MusicBrainz", async () 
   open.mockRestore();
 });
 
+test("a radio filtered with the Discogs fallback credits MusicBrainz too", async () => {
+  await setup({ ...radio(), model_version: "item2vec-2026-12-02+hw2+labels-dc+replays" });
+
+  await screen.findByTestId("credit");
+  expect(screen.getByTestId("credit")).toHaveTextContent(MUSICBRAINZ_CREDIT);
+});
+
 test("other radios show no credit", async () => {
   await setup();
   await screen.findByTestId("keep-going");

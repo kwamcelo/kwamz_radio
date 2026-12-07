@@ -91,7 +91,7 @@ Training, publish, coverage, the MusicBrainz dump and the index: [docs/data.md#i
 - **Radio methods** (`generators/methods/`): the ways of making a radio that a radio check compares, blind. New method = new module + one line.
 - **Re-ranker**: similarity + artist affinity + a discovery bonus for less-played songs; same artist kept 3 slots apart.
 - **Trust floor**: `ITEM2VEC_DISCOVERY_MIN_LISTENERS` limits the discovery bonus to songs enough ListenBrainz users played.
-- **Label filter**: drops candidates whose artist's MusicBrainz genre tags don't fit the seed artist's (`ITEM2VEC_LABELS`, off by default).
+- **Label filter**: drops candidates whose artist's MusicBrainz genre tags (Discogs styles as backup) don't fit the seed artist's (`ITEM2VEC_LABELS`, off by default).
 - **Apple search**: close neighbours the index has no Apple ID for are searched on Apple at radio time (≤3 s per radio, cached).
 - **Same release**: a seed the model doesn't know can stand in with the songs on its release (≤2 s per radio, cached).
 - **Personal playlists** (owner only): a seed can stand in with songs from the owner's own playlists, kept on the owner's machine.

@@ -20,11 +20,13 @@
    nearest songs it has no Apple ID for are searched on Apple Music by artist + title
    (`apple_search`, at most ITEM2VEC_APPLE_SEARCH_BUDGET_S per radio).
    With the label filter on (ITEM2VEC_LABELS, or the `baseline_labels` radio method),
-   candidates whose artist's MusicBrainz genre tags don't fit the seed artist's are
-   dropped first, before Apple search too (`labels`). When it filters, model_version
-   ends in "+labels" and a short radio is not topped up. A seed without an artist MBID
-   that the model knows (local index) gets the one on its own index row, even when a
-   forced stand-in made the query vector; otherwise its artist is found by name.
+   candidates whose artist's MusicBrainz genre tags (or, for artists without any,
+   Discogs styles when configured) don't fit the seed artist's are dropped first,
+   before Apple search too (`labels`). When it filters, model_version ends in "+labels"
+   ("+labels-dc" with Discogs) and a short radio is not topped up. A seed without an
+   artist MBID that the model knows (local index) gets the one on its own index row,
+   even when a forced stand-in made the query vector; otherwise its artist is found by
+   name.
 3. Re-ranking: seed similarity + the user's like/ban affinity for the artist + a small
    discovery bonus for less-played songs that still fit (optionally only for songs with
    enough distinct listeners to trust), then picked greedily so no artist appears twice
@@ -160,6 +162,11 @@ class Item2VecSettings(BaseSettings):
     labels_path: Path | None = None
     labels_min_votes: int = Field(default=1, ge=1)
     labels_min_similarity: float = 0.15
+    # Discogs styles for artists without MusicBrainz genre tags: artist_styles.parquet
+    # from `python -m kwamz_pipeline.discogs styles`. Unset (or missing): MusicBrainz only.
+    # An artist needs at least `labels_discogs_min_records` records with a style.
+    labels_discogs_path: Path | None = None
+    labels_discogs_min_records: int = Field(default=2, ge=1)
 
 
 def artist_key(artist: str) -> str:
@@ -182,10 +189,13 @@ def reranker_version(settings: Item2VecSettings, has_listeners: bool = True) -> 
     return f"{RERANKER_VERSION}-floor{floor}" + ("" if has_listeners else "-nodata")
 
 
-def radio_version(base: str, *, labels: bool = False, replays: bool = False) -> str:
+def radio_version(
+    base: str, *, labels: bool = False, discogs: bool = False, replays: bool = False
+) -> str:
     """The model and re-ranker (`base`), then what else shaped this radio, always in
-    this order: e.g. 'item2vec-2026-12-02+hw2-floor10+labels+replays'."""
-    steps = (("labels", labels), ("replays", replays))
+    this order: e.g. 'item2vec-2026-12-02+hw2-floor10+labels+replays'. The label filter
+    is 'labels-dc' when Discogs styles were loaded as the fallback (`discogs`)."""
+    steps = (("labels-dc" if discogs else "labels", labels), ("replays", replays))
     return base + "".join(f"+{name}" for name, on in steps if on)
 
 
@@ -384,7 +394,16 @@ def labels_from(settings: Item2VecSettings) -> LabelFilter:
     elif not path.is_file():
         log.warning("label filter: %s not found, nothing is filtered", path)
     else:
-        tags = load_tags(path.resolve(), settings.labels_min_votes)
+        discogs = settings.labels_discogs_path
+        if discogs is not None and not discogs.is_file():
+            log.warning("label filter: %s not found, MusicBrainz tags only", discogs)
+            discogs = None
+        tags = load_tags(
+            path.resolve(),
+            settings.labels_min_votes,
+            discogs.resolve() if discogs else None,
+            settings.labels_discogs_min_records,
+        )
     return LabelFilter(tags, settings.labels_min_similarity)
 
 
@@ -478,6 +497,7 @@ class Item2VecGenerator:
         strategy: SeedStrategy | None = None
         query: FoundSeed | None = None
         picked: list[Candidate] = []
+        filtered = False  # by the label filter
         s = self._settings
         exclude = exclude | {seed.id}
         with self._pool.connection() as conn:
@@ -488,8 +508,12 @@ class Item2VecGenerator:
                 strategy, vector = query.strategy, query.vector
                 keep = self._label_filter(conn, seed, query.artist_mbid)
                 affinity, replayed = self._affinity(conn, user_id)
+                filtered = keep is not None
                 version = self.version = radio_version(
-                    base, labels=keep is not None, replays=replayed
+                    base,
+                    labels=filtered,
+                    discogs=filtered and self._labels is not None and self._labels.uses_discogs,
+                    replays=replayed,
                 )
                 candidates = _kept(
                     keep, self._neighbours.nearest(conn, vector, exclude, s.candidates)
@@ -511,7 +535,7 @@ class Item2VecGenerator:
                 picked = _unique(picked, exclude)
         tracks = [c.id for c in picked]
         # A radio the label filter made short stays short: the fill isn't filtered.
-        if len(tracks) < n and "+labels" not in version:
+        if len(tracks) < n and not filtered:
             tracks = self._fill_up(user_id, seed, n, exclude, picked)
         # Nothing in item2vec space to go on: the radio is the dummy's, which starts from
         # the seed's artist.
@@ -531,12 +555,12 @@ class Item2VecGenerator:
             return None
         if seed.artist_mbid is None and (mbid := parse_uuid(own_artist)) is not None:
             seed = seed.model_copy(update={"artist_mbid": mbid})
-        outcome, seed_tags = self._labels.seed_tags(conn, seed)
-        if seed_tags is None:
+        outcome, seed_labels = self._labels.seed_tags(conn, seed)
+        if seed_labels is None:
             log.info("label filter: %s for %r, nothing filtered", outcome, seed.artist)
             return None
         labels = self._labels
-        return lambda artist_mbid: labels.keeps(seed_tags, artist_mbid)
+        return lambda artist_mbid: labels.keeps(seed_labels, artist_mbid)
 
     def _fill_up(
         self,

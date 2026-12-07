@@ -13,8 +13,15 @@ import pyarrow.parquet as pq
 import pytest
 from psycopg_pool import ConnectionPool
 
-from kwamz_api.generators.item2vec import Item2VecGenerator, Item2VecSettings
-from kwamz_api.generators.labels import ArtistTags, LabelFilter, similarity, tag_vector
+from kwamz_api.generators.item2vec import Item2VecGenerator, Item2VecSettings, radio_version
+from kwamz_api.generators.labels import (
+    ArtistTags,
+    LabelFilter,
+    Labels,
+    similarity,
+    style_vector,
+    tag_vector,
+)
 from kwamz_api.generators.methods import (
     METHODS,
     NoFill,
@@ -25,6 +32,7 @@ from kwamz_api.generators.methods import (
     stand_in_personal,
     stand_in_personal_labels,
 )
+from kwamz_core.discogs import BROAD_STYLES
 from kwamz_core.embeddings import EMBEDDING_DIM, to_pgvector
 from kwamz_core.personal import PersonalPlaylists
 from kwamz_core.radio import GeneratorDeps
@@ -57,7 +65,8 @@ def write_tags(path: Path, rows: list[TagRow]) -> Path:
 def no_local_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """Settings come from each test, not from the developer's .env or environment."""
     monkeypatch.chdir(tmp_path)
-    for name in ("LABELS", "LABELS_PATH", "INDEX_DIR", "PERSONAL_DIR", "PERSONAL_OWNER"):
+    names = ("LABELS", "LABELS_PATH", "LABELS_DISCOGS_PATH", "INDEX_DIR", "PERSONAL_DIR")
+    for name in (*names, "PERSONAL_OWNER"):
         monkeypatch.delenv(f"ITEM2VEC_{name}", raising=False)
 
 
@@ -102,6 +111,122 @@ def test_load_keeps_genre_tags_with_enough_votes(tmp_path: Path) -> None:
     assert tags.get("a4") is None
     assert tags.mbid_named("prospa") == "a1"
     assert tags.mbid_named("Twin") is None
+
+
+# --- Discogs styles, for artists MusicBrainz hasn't tagged -------------------------------
+
+# mbid, name, name_unique, style, records, artist_records, artist_records_specific
+type StyleRow = tuple[str, str, bool, str, int, int, int]
+
+
+def write_styles(path: Path, rows: list[StyleRow]) -> Path:
+    schema = pa.schema(
+        [
+            ("artist_mbid", pa.string()),
+            ("artist", pa.string()),
+            ("name_unique", pa.bool_()),
+            ("style", pa.string()),
+            ("records", pa.int32()),
+            ("artist_records", pa.int32()),
+            ("artist_records_specific", pa.int32()),
+        ]
+    )
+    columns = list(zip(*rows, strict=True)) if rows else [[] for _ in schema.names]
+    pq.write_table(pa.table(dict(zip(schema.names, columns, strict=True)), schema=schema), path)
+    return path
+
+
+def style(mbid: str, name: str, s: str, n: int, total: int, specific: int) -> StyleRow:
+    return (mbid, name, True, s, n, total, specific)
+
+
+MB_TAGS: list[TagRow] = [
+    ("mb", "Skepta", True, "grime", 3, True),
+    ("generic", "Generic", True, "hip hop", 4, True),  # only a generic tag: no MB labels
+    ("plain", "Plain", True, "british", 2, False),  # no genre tag
+]
+STYLES: list[StyleRow] = [
+    style("mb", "Skepta", "Drill", 9, 9, 9),  # MusicBrainz has labels: Discogs is ignored
+    style("generic", "Generic", "Drill", 5, 6, 6),
+    style("generic", "Generic", "Trap", 2, 6, 6),
+    style("plain", "Plain", "Contemporary R&B", 3, 3, 3),
+    style("dc", "Discogs Only", "Grime", 4, 4, 4),  # not in the MusicBrainz tag file
+    style("one", "One", "Grime", 1, 1, 1),  # a single record: too little evidence
+    style("broad", "Broad", "Synth-pop", 3, 3, 0),  # only broad styles: no labels
+    style("broad", "Broad", "Soundtrack", 1, 3, 0),
+    # two Synth-pop records and one Grime one: one record that isn't broad, too few
+    style("mostly", "Mostly", "Synth-pop", 2, 3, 1),
+    style("mostly", "Mostly", "Grime", 1, 3, 1),
+    ("twin", "Twin", False, "Grime", 3, 3, 3),  # another MusicBrainz artist is "Twin"
+]
+
+
+def load_both(tmp_path: Path, min_records: int = 2) -> ArtistTags:
+    return ArtistTags.load(
+        write_tags(tmp_path / "t.parquet", MB_TAGS),
+        discogs_path=write_styles(tmp_path / "s.parquet", STYLES),
+        discogs_min_records=min_records,
+    )
+
+
+def test_artists_without_musicbrainz_labels_fall_back_to_discogs(tmp_path: Path) -> None:
+    tags = load_both(tmp_path)
+
+    assert tags.labels("mb") == Labels("musicbrainz", {"grime": 3})
+    assert tags.labels("generic") == Labels("discogs", {"Drill": 5, "Trap": 2})
+    assert tags.labels("plain") == Labels("discogs", {"Contemporary R&B": 3})
+    assert tags.labels("dc") == Labels("discogs", {"Grime": 4})
+    assert tags.labels("unknown") is None and tags.labels(None) is None
+    assert tags.get("generic") is None  # `get` stays MusicBrainz only
+    assert tags.mbid_named("generic") == "generic"  # found by name: it has labels now
+
+
+def test_artists_labelled_only_by_discogs_are_found_by_unique_name(tmp_path: Path) -> None:
+    tags = load_both(tmp_path)
+    assert tags.mbid_named("discogs only") == "dc"  # named only in the Discogs file
+    assert tags.mbid_named("Twin") is None  # not a unique name
+    assert tags.mbid_named("One") is None  # no labels: too few records
+    without = ArtistTags.load(write_tags(tmp_path / "t2.parquet", MB_TAGS))
+    assert without.mbid_named("discogs only") is None
+
+
+def test_a_discogs_artist_needs_enough_records_with_a_specific_style(tmp_path: Path) -> None:
+    assert load_both(tmp_path).labels("one") is None
+    assert load_both(tmp_path, min_records=1).labels("one") == Labels("discogs", {"Grime": 1})
+    assert load_both(tmp_path, min_records=6).labels("generic") is not None  # 6 records
+    assert load_both(tmp_path, min_records=7).labels("generic") is None
+    # 2 × Synth-pop + 1 × Grime: three records, but only one that isn't broad
+    assert load_both(tmp_path).labels("mostly") is None
+    assert load_both(tmp_path, min_records=1).labels("mostly") == Labels("discogs", {"Grime": 1})
+
+
+def test_broad_styles_are_dropped(tmp_path: Path) -> None:
+    assert {"Electro", "Synth-pop", "Pop Rap", "Soundtrack", "Vocal"} <= BROAD_STYLES
+    assert style_vector({"Grime": 3, "Electro": 5, "Pop Rap": 2}) == {"Grime": 3}
+    assert load_both(tmp_path, min_records=0).labels("broad") is None  # only broad styles
+
+
+def test_labels_from_different_sources_are_never_compared(tmp_path: Path) -> None:
+    tags = load_both(tmp_path)
+    labels = LabelFilter(tags, 0.15)
+    musicbrainz_seed, discogs_seed = tags.labels("mb"), tags.labels("dc")
+    assert musicbrainz_seed is not None and discogs_seed is not None
+
+    # a Discogs-labelled candidate for a MusicBrainz-labelled seed counts as untagged
+    assert labels.keeps(musicbrainz_seed, "generic")  # Drill vs grime: would differ
+    assert labels.keeps(discogs_seed, "mb")  # and the other way round
+    # within one source, the usual rule
+    assert not labels.keeps(discogs_seed, "generic")  # Drill, Trap vs Grime
+    assert labels.keeps(discogs_seed, "dc")
+    assert labels.keeps(discogs_seed, "unknown")
+
+
+def test_without_discogs_labels_are_musicbrainz_only(tmp_path: Path) -> None:
+    tags = ArtistTags.load(write_tags(tmp_path / "t.parquet", MB_TAGS))
+    assert tags.discogs == {}
+    assert tags.labels("mb") == Labels("musicbrainz", {"grime": 3})
+    assert all(tags.labels(m) is None for m in ("generic", "plain", "dc"))
+    assert tags.mbid_named("generic") is None
 
 
 # --- the generator -----------------------------------------------------------------------
@@ -278,7 +403,7 @@ def test_a_seed_without_an_artist_mbid_is_found_by_its_unique_name(
     result = generator(pool, LabelFilter(tags, 0.15), 5).generate(uuid.uuid4(), seed)
 
     assert result.model_version.endswith("+labels")
-    assert result.tracks == []
+    assert artists_of(data, result.tracks) == set()  # "Other" dropped
 
 
 def test_a_name_other_musicbrainz_artists_share_is_not_used(
@@ -348,7 +473,69 @@ def test_normal_radios_with_labels_on_are_not_topped_up(
     result = gen.generate(uuid.uuid4(), seed)
 
     assert result.model_version.endswith("+labels")
-    assert result.tracks == []
+    assert artists_of(data, result.tracks) == set()  # "Other" dropped
+    assert len(result.tracks) <= 5  # and not topped up to 20 (only 5 candidates)
+
+
+@pytest.mark.parametrize("discogs", ["set", "unset", "missing"])
+def test_discogs_styles_label_a_seed_only_when_configured(
+    data: Data, pool: ConnectionPool, tmp_path: Path, discogs: str
+) -> None:
+    centre, other = others(data)
+    seed_artist = uuid.uuid4()
+    seed = data.song("Seed", "Seed", near(centre, data.rng), artist_mbid=seed_artist)
+    tags = write_tags(tmp_path / "t.parquet", [("x", "X", True, "house", 1, True)])
+    styles = write_styles(
+        tmp_path / "s.parquet",
+        [
+            style(str(seed_artist), "Seed", "Grime", 3, 3, 3),
+            style(str(other), "Other", "Afrobeat", 4, 4, 4),
+        ],
+    )
+    path = {"set": styles, "unset": None, "missing": tmp_path / "missing.parquet"}[discogs]
+    config = settings(
+        labels=True, labels_path=tags, labels_discogs_path=path, candidates=5, widen_to=5
+    )
+    gen = Item2VecGenerator(GeneratorDeps(pool=pool, catalog=None), config, fill=NoFill())
+
+    result = gen.generate(uuid.uuid4(), seed)
+
+    if discogs == "set":
+        assert result.model_version.endswith("+labels-dc")
+        assert artists_of(data, result.tracks) == set()  # "Other" dropped
+    else:  # exactly as before: the seed artist has no MusicBrainz tags
+        assert "+labels" not in result.model_version
+        assert artists_of(data, result.tracks) == {"Other"}
+
+
+def test_the_version_says_when_discogs_styles_were_loaded(
+    data: Data, pool: ConnectionPool, tmp_path: Path
+) -> None:
+    """A MusicBrainz-tagged seed: filtered either way, `-dc` only with Discogs loaded."""
+    centre, other = others(data)
+    seed_artist = uuid.uuid4()
+    seed = data.song("Seed", "Seed", near(centre, data.rng), artist_mbid=seed_artist)
+    tags = write_tags(
+        tmp_path / "t.parquet",
+        [
+            (str(seed_artist), "Seed", True, "reggaeton", 1, True),
+            (str(other), "Other", True, "afrobeats", 3, True),
+        ],
+    )
+    styles = write_styles(tmp_path / "s.parquet", [style("x", "X", "Grime", 3, 3, 3)])
+    deps = GeneratorDeps(pool=pool, catalog=None)
+    versions = []
+    for path in (None, styles):
+        config = settings(labels=True, labels_path=tags, labels_discogs_path=path)
+        gen = Item2VecGenerator(deps, config.model_copy(update={"candidates": 5}), fill=NoFill())
+        versions.append(gen.generate(uuid.uuid4(), seed).model_version)
+
+    assert versions[0].endswith("+hw2+labels")
+    assert versions[1].endswith("+hw2+labels-dc")
+    assert radio_version("m+hw2", labels=True, discogs=True, replays=True) == (
+        "m+hw2+labels-dc+replays"
+    )
+    assert radio_version("m+hw2", discogs=True) == "m+hw2"  # not filtered: no step
 
 
 def test_baseline_labels_is_a_radio_method(

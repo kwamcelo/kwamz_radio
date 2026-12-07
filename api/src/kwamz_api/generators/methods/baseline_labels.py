@@ -1,6 +1,8 @@
-"""The baseline with the label filter on: neighbours whose artist's MusicBrainz genre
-tags don't fit the seed artist's are dropped (see `kwamz_api.generators.labels`). On here
-whatever ITEM2VEC_LABELS says; left out of checks without the tag file."""
+"""The baseline with the label filter on: neighbours whose artist's labels don't fit the
+seed artist's are dropped. Labels are MusicBrainz genre tags, with Discogs styles as the
+fallback for untagged artists when ITEM2VEC_LABELS_DISCOGS_PATH is set (see
+`kwamz_api.generators.labels`). On here whatever ITEM2VEC_LABELS says; left out of checks
+without the MusicBrainz tag file."""
 
 from collections.abc import Sequence
 
