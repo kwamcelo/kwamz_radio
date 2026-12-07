@@ -73,6 +73,12 @@ With `ITEM2VEC_DISCOVERY_MIN_LISTENERS=10`, only songs at least 10 distinct List
 - The seed artist is its MBID, else, when the model knows the seed (local index, even for a forced stand-in), the artist on its own index row, else the one the database has for its name; only when neither gives one, the one MusicBrainz artist with exactly that name (a collaboration credit like "A & B" matches none).
 - Songs without an Apple ID are filtered before Apple search, so no lookups are spent on them.
 - **Where it's on:** the `*_labels` radio methods, and normal radios only with `ITEM2VEC_LABELS=true` (off by default). It needs `ITEM2VEC_LABELS_PATH`; without it (or if the file is missing) nothing is filtered, with a warning.
+- **Discogs backup** (optional, `ITEM2VEC_LABELS_DISCOGS_PATH`; file: [data.md](data.md#discogs-styles)): an artist without MusicBrainz genre tags (or only generic ones) falls back to its Discogs styles. Each artist's labels come from one source; Discogs never overrides or mixes with MusicBrainz.
+  - A style's weight is how many of the artist's records have it. Broad styles are dropped (`kwamz_core.discogs.BROAD_STYLES`: Electro, Synth-pop, Pop Rap, Soundtrack, …).
+  - An artist needs at least `ITEM2VEC_LABELS_DISCOGS_MIN_RECORDS` (2) records with a style that isn't broad.
+  - The sources use different words ("uk drill" vs "Drill"), so a candidate labelled by the other source than the seed artist counts as untagged and is kept.
+  - A seed found by name can be any MusicBrainz artist with a unique name and labels from either source.
+  - With the file loaded, a filtered radio's `model_version` ends in `+labels-dc` instead of `+labels`. Unset or missing file: MusicBrainz only, as before.
 - When it runs, `model_version` ends in `+labels`, the app shows the MusicBrainz credit with the radio, and a short radio stays short: no fill from the dummy.
 
 ## Personal playlists (owner only)

@@ -1047,6 +1047,22 @@ def test_a_seed_without_an_artist_mbid_is_filtered_by_its_index_rows_artist(
     assert len(titles) == 5 and all(t.startswith("Fits ") for t in titles)
 
 
+def test_the_index_rows_artist_can_be_labelled_by_discogs(
+    world: World, pool: ConnectionPool, db: psycopg.Connection
+) -> None:
+    seed_artist, fits, other, seed_row = label_world(world)
+    seed = world.app_song("Seed", "Seed Artist", apple_id=world.items[seed_row]["apple_id"])
+    styles = {seed_artist: {"Grime": 3.0}, fits: {"Grime": 2.0}, other: {"Afrobeat": 4.0}}
+    labels = LabelFilter(ArtistTags({}, {}, discogs=styles), 0.15)
+    gen = world.generator(pool, fill=NoFill(), labels=labels, candidates=50)
+
+    result = gen.generate(uuid.uuid4(), seed)
+
+    assert result.model_version.endswith("+labels-dc")
+    titles = [s.title for s in stored(db, result.tracks)]
+    assert len(titles) == 5 and all(t.startswith("Fits ") for t in titles)
+
+
 def test_a_seeds_own_artist_mbid_still_comes_first(
     world: World, pool: ConnectionPool, db: psycopg.Connection
 ) -> None:

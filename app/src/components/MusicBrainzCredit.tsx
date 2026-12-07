@@ -6,8 +6,10 @@ export const MUSICBRAINZ_CREDIT = "Genre data from MusicBrainz (CC BY-NC-SA)";
 export const MUSICBRAINZ_URL = "https://musicbrainz.org";
 export const LICENCE_URL = "https://creativecommons.org/licenses/by-nc-sa/4.0/";
 
-// A radio filtered by labels says so in its model_version ("...+labels").
-export const usesLabels = (modelVersion: string) => modelVersion.split("+").includes("labels");
+// A radio filtered by labels says so in its model_version ("...+labels", or "+labels-dc"
+// when artists MusicBrainz hasn't tagged fell back to Discogs styles).
+export const usesLabels = (modelVersion: string) =>
+  modelVersion.split("+").some((step) => step === "labels" || step.startsWith("labels-"));
 
 export function MusicBrainzCredit({ testID = "credit" }: { testID?: string }) {
   return (
