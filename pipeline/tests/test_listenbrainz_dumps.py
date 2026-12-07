@@ -35,7 +35,8 @@ def test_latest_dump_url_picks_newest_listens_archive() -> None:
 
 def test_user_agent_is_generic() -> None:
     assert "@" not in USER_AGENT
-    assert USER_AGENT.startswith("kwamz-radio-pipeline/")
+    assert USER_AGENT.startswith("music-radio-research/")
+    assert "kwamz" not in USER_AGENT
 
 
 URL = "https://example.org/dumps/listens.tar.zst"

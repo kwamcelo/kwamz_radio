@@ -594,7 +594,8 @@ def test_requests_use_a_generic_user_agent(conn: psycopg.Connection) -> None:
     for request in h.web.hits(LB) + h.web.hits(MB):
         assert request.headers["User-Agent"] == USER_AGENT
     assert "@" not in USER_AGENT
-    assert USER_AGENT.startswith("kwamz-radio/")
+    assert USER_AGENT.startswith("music-radio-research/")
+    assert "kwamz" not in USER_AGENT and "github" not in USER_AGENT
 
 
 def test_musicbrainz_is_limited_to_one_request_per_second() -> None:

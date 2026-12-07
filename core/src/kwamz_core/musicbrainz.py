@@ -1,7 +1,7 @@
 """ListenBrainz and MusicBrainz web-service clients used by the song resolver.
 
 Both services ask automated clients for a descriptive User-Agent. Ours is generic on
-purpose: it names the project, never a person or an email address.
+purpose: it names neither the project, a person, an account nor an email address.
 """
 
 import threading
@@ -13,7 +13,7 @@ from uuid import UUID
 import httpx
 from pydantic import BaseModel
 
-USER_AGENT = "kwamz-radio/0.1 ( https://github.com/kwamcelo/kwamz_radio )"
+USER_AGENT = "music-radio-research/0.1 ( non-commercial )"
 LISTENBRAINZ_BASE = "https://api.listenbrainz.org"
 MUSICBRAINZ_BASE = "https://musicbrainz.org"
 # https://musicbrainz.org/doc/MusicBrainz_API/Rate_Limiting: one request per second.
