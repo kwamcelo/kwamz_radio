@@ -1,8 +1,8 @@
 """The owner's daily Apple Music play history → the replays file (`kwamz_core.replays`).
 
 Reads `Apple Music - Play History Daily Tracks.csv` (zipped or not) row by row: one row
-per song and day, with the song's Apple Music ID, the day (the owner's own calendar
-day), how the day's play of it ended and its play count. (The export's Play Activity
+per song and day, with the song's Apple Music ID, the day (a UTC day, not the owner's
+local one), how the day's play of it ended and its play count. (The export's Play Activity
 CSV has no song IDs and, in recent exports, no artist names either.)
 
 * A day counts for a song if it was played to the end that day: any of its rows for
@@ -34,11 +34,10 @@ from typing import TextIO
 
 from kwamz_core.replays import ReplayedSong, Replays
 from kwamz_core.resolver import normalize
-from kwamz_pipeline.imports.apple import end_reason
+from kwamz_pipeline.imports.apple import DAILY_TRACKS_FILE, end_reason, split_description
 from kwamz_pipeline.imports.plays import EndReason
 from kwamz_pipeline.personal import TRACKS_FILE, PersonalExportError, _find, _read_json, _tracks
 
-DAILY_TRACKS_FILE = "Apple Music - Play History Daily Tracks.csv"
 COLUMNS = ("Track Identifier", "Date Played", "End Reason Type", "Track Description")
 MIN_DAYS = 5
 
@@ -60,13 +59,6 @@ class _Song:
     plays: int = 0
     apple_ids: set[str] = field(default_factory=set)
     spellings: Counter[tuple[str, str]] = field(default_factory=Counter)
-
-
-def split_description(description: str) -> tuple[str, str]:
-    """ "Artist - Title" → (title, artist). An artist with " - " in it is split wrongly,
-    which only costs the name match of a song the model has no Apple ID for."""
-    artist, _, title = description.partition(" - ")
-    return title.strip(), artist.strip()
 
 
 def _count(value: str | None) -> int | None:

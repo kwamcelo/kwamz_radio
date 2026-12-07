@@ -80,8 +80,12 @@ def test_upload_stores_only_the_history_and_queues_a_job(
 
     assert store.list_keys("exports/uploads/") == [upload_key(import_id)]
     with zipfile.ZipFile(store.root / upload_key(import_id)) as z:
-        [name] = z.namelist()
-    assert name.endswith("Apple Music Activity/Apple Music Play Activity.csv")
+        names = sorted(z.namelist())
+    # Play Activity, and Daily Tracks to fill in its artists; nothing else.
+    assert [n.rsplit("/", 1)[-1] for n in names] == [
+        "Apple Music - Play History Daily Tracks.csv",
+        "Apple Music Play Activity.csv",
+    ]
 
 
 def test_status_after_processing(

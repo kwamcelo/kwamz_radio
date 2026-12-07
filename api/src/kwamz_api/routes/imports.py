@@ -113,6 +113,11 @@ def create_import(
                 "That ZIP has both Spotify and Apple history; please upload them one at a time.",
             )
         [source] = found.sources
+        minimal = Path(tmp) / "history.zip"
+        try:
+            write_minimal_zip(found, source, minimal)
+        except ExportError as exc:
+            raise HTTPException(status.HTTP_400_BAD_REQUEST, str(exc)) from exc
 
         row = conn.execute(
             "insert into imports (user_id, source, consent_at) values (%s, %s, now()) returning id",
@@ -120,8 +125,6 @@ def create_import(
         ).fetchone()
         assert row is not None
         import_id: UUID = row[0]
-        minimal = Path(tmp) / "history.zip"
-        write_minimal_zip(found, source, minimal)
         key = upload_key(import_id)
         store.upload(minimal, key)
 

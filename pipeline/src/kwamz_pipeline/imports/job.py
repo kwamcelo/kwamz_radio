@@ -123,8 +123,16 @@ def parse_export(
             raise ExportError("A Spotify history file couldn't be read.") from exc
         return plays, asdict(s_stats)
     a_stats = AppleStats()
+    daily: list[bytes] = []
+    for name, content in sorted(found.apple_daily_tracks):
+        try:
+            content.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            log.warning("Ignoring %s: it isn't UTF-8 text", name)
+            continue
+        daily.append(content)
     try:
-        plays = list(parse_apple(contents, user, a_stats))
+        plays = list(parse_apple(contents, user, a_stats, daily))
     except (ValueError, UnicodeDecodeError) as exc:
         raise ExportError("The Apple Play Activity file couldn't be read.") from exc
     return plays, asdict(a_stats)
@@ -277,6 +285,11 @@ def process_export(
 ) -> ImportOutcome:
     """Everything an import does apart from bookkeeping in the `imports` table."""
     plays, parse_stats = parse_export(found, source, user)
+    if not plays and parse_stats.get("no_artist_found", 0) > parse_stats.get("unusable", 0):
+        raise ExportError(
+            "The Apple Play Activity file has no artist names. Upload the whole Apple export"
+            " ZIP, which also has the Daily Tracks file the artists come from."
+        )
     if not plays:
         raise ExportError(f"No music plays were found in the {source.title()} history files.")
     stored, report = resolve_plays(plays, resolver, progress)

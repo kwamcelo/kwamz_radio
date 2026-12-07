@@ -6,7 +6,8 @@ documented formats). `spotify_zip` / `apple_zip` package them the way the servic
 * Spotify: `my_spotify_data.zip` → `Spotify Extended Streaming History/*.json` (plus a
   PDF read-me and the video history, which are ignored).
 * Apple: `Apple Media Services information.zip` → `Apple_Media_Services.zip` →
-  `Apple Music Activity/Apple Music Play Activity.csv` (plus other files, ignored).
+  `Apple Music Activity/Apple Music Play Activity.csv` and a small Daily Tracks file
+  (`DAILY_TRACKS_CSV`, plus other files, ignored).
 
 Expected outcome (see the tests):
   Spotify: 12 rows → 8 music plays (2 podcast/audiobook, 1 incognito, 1 bad timestamp).
@@ -26,6 +27,11 @@ FIXTURES = Path(__file__).resolve().parents[3] / "tests" / "fixtures" / "exports
 SPOTIFY_DIR = FIXTURES / "spotify"
 APPLE_DIR = FIXTURES / "apple"
 USER_KEY = b"test-user-hash-key-0123456789"
+# The fixture Play Activity has artist columns, so this only has to be kept, not used.
+DAILY_TRACKS_CSV = (
+    "Track Identifier,Media type,Date Played,End Reason Type,Track Description\n"
+    "1,AUDIO,20230501,NATURAL_END_OF_TRACK,M83 - Midnight City\n"
+)
 
 
 def spotify_zip(dest_dir: Path) -> Path:
@@ -45,6 +51,9 @@ def apple_zip(dest_dir: Path) -> Path:
     with zipfile.ZipFile(inner, "w") as z:
         for file in sorted(APPLE_DIR.rglob("*.csv")):
             z.write(file, file.relative_to(APPLE_DIR).as_posix())
+        z.writestr(
+            "Apple Music Activity/Apple Music - Play History Daily Tracks.csv", DAILY_TRACKS_CSV
+        )
         z.writestr("Apple Music Activity/Apple Music Library Tracks.json", b"[]")
         z.writestr("Stores Activity/Other Purchases.csv", b"Item,Price\n")
     outer = dest_dir / "Apple Media Services information.zip"
