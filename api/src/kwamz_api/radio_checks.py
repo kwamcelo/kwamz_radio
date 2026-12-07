@@ -20,12 +20,14 @@ their checks carry that ID, never the name. A tester check is always `baseline` 
 playlists (they're the owner's only), likes or bans.
 """
 
+import fcntl
 import hashlib
 import json
 import os
 import random
 import threading
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -46,6 +48,9 @@ OWNER = "owner"
 TESTER_METHODS = ("baseline", "baseline_labels")
 TESTER_SONGS_PER_RADIO = 10
 CONSENT_FILE = "consent.jsonl"
+# Locked (flock) by everything that writes CONSENT_FILE, across processes: the API and
+# the local `radio_check_testers` command.
+CONSENT_LOCK = "consent.lock"
 # Every method waits this long for Apple search (normal radios: a few seconds), so
 # answers arriving late don't favour the methods that happen to run later.
 CHECK_SEARCH_WAIT_S = 15.0
@@ -136,10 +141,12 @@ class RadioChecks:
             "consented_at": datetime.now(UTC).isoformat(),
             "consent_sha256": hashlib.sha256(consent_text.encode()).hexdigest(),
         }
-        with self._lock:
-            self._folder.mkdir(parents=True, exist_ok=True)
-            with (self._folder / CONSENT_FILE).open("a") as f:
-                f.write(json.dumps(line) + "\n")
+        with (
+            self._lock,
+            consent_lock(self._folder),
+            (self._folder / CONSENT_FILE).open("a") as f,
+        ):
+            f.write(json.dumps(line) + "\n")
         return tester
 
     def create_for_tester(self, conn: psycopg.Connection, tester: UUID, seed: Song) -> Check:
@@ -289,6 +296,18 @@ class RadioChecks:
             ],
             votes={UUID(k): v for k, v in record["votes"].items()},
         )
+
+
+@contextmanager
+def consent_lock(folder: Path) -> Iterator[None]:
+    """Holds the consent file's lock, shared with other processes (creates the folder)."""
+    folder.mkdir(parents=True, exist_ok=True)
+    with (folder / CONSENT_LOCK).open("a") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(f, fcntl.LOCK_UN)
 
 
 def _consent_tester(line: str) -> str | None:
