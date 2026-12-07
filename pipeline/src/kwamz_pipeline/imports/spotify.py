@@ -15,7 +15,8 @@ The fields used here:
     incognito_mode                      private session
 
 Everything else (IP address, user agent, country, platform, Spotify URIs, `username`)
-is ignored and never stored. No Spotify API is called.
+is ignored and never stored (`keep_fields` drops it from what an upload keeps). No
+Spotify API is called.
 """
 
 import re
@@ -53,6 +54,36 @@ class SpotifyStats:
     not_music: int = 0  # podcast episodes, audiobooks, rows without a track
     incognito: int = 0  # private-session plays: skipped on purpose
     unusable: int = 0  # bad timestamp or play length
+
+
+# Fields the parser reads, and those it only checks are set (podcasts, audiobooks).
+FIELDS = (
+    "ts",
+    "ms_played",
+    "master_metadata_track_name",
+    "master_metadata_album_artist_name",
+    "master_metadata_album_album_name",
+    "reason_start",
+    "reason_end",
+    "skipped",
+    "incognito_mode",
+)
+MARKERS = ("episode_name", "spotify_episode_uri", "audiobook_title", "audiobook_uri")
+
+
+def keep_fields(content: bytes) -> bytes:
+    """A history file with only the fields the parser reads; the podcast and audiobook
+    fields become `true` when set."""
+    rows = orjson.loads(content)
+    if not isinstance(rows, list):
+        raise ValueError("Spotify history file is not a JSON array")
+    kept = [
+        {k: row[k] for k in FIELDS if k in row} | {k: True for k in MARKERS if row.get(k)}
+        if isinstance(row, dict)
+        else row
+        for row in rows
+    ]
+    return orjson.dumps(kept)
 
 
 def is_audio_history(name: str) -> bool:
