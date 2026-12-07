@@ -22,7 +22,9 @@
    With the label filter on (ITEM2VEC_LABELS, or the `baseline_labels` radio method),
    candidates whose artist's MusicBrainz genre tags don't fit the seed artist's are
    dropped first, before Apple search too (`labels`). When it filters, model_version
-   ends in "+labels" and a short radio is not topped up.
+   ends in "+labels" and a short radio is not topped up. A seed without an artist MBID
+   that the model knows (local index) gets the one on its own index row, even when a
+   forced stand-in made the query vector; otherwise its artist is found by name.
 3. Re-ranking: seed similarity + the user's like/ban affinity for the artist + a small
    discovery bonus for less-played songs that still fit (optionally only for songs with
    enough distinct listeners to trust), then picked greedily so no artist appears twice
@@ -62,6 +64,7 @@ from kwamz_api.generators.apple_search import (
 )
 from kwamz_api.generators.dummy import DummyGenerator, title_key
 from kwamz_api.generators.labels import LabelFilter, load_tags
+from kwamz_api.generators.lookups import parse_uuid
 from kwamz_api.generators.neighbours import (
     NO_MODEL,
     ArtistFilter,
@@ -480,11 +483,10 @@ class Item2VecGenerator:
         with self._pool.connection() as conn:
             base = f"{self._neighbours.model_version(conn)}+{self._reranker}"
             version = self.version = base
-            found = self._neighbours.query_vector(conn, seed, self.fallbacks, user_id)
-            if found is not None:
-                strategy, vector = found
-                query = FoundSeed(strategy, vector)
-                keep = self._label_filter(conn, seed)
+            query = self._neighbours.query_vector(conn, seed, self.fallbacks, user_id)
+            if query is not None:
+                strategy, vector = query.strategy, query.vector
+                keep = self._label_filter(conn, seed, query.artist_mbid)
                 affinity, replayed = self._affinity(conn, user_id)
                 version = self.version = radio_version(
                     base, labels=keep is not None, replays=replayed
@@ -518,11 +520,17 @@ class Item2VecGenerator:
         )
         return result, query
 
-    def _label_filter(self, conn: psycopg.Connection, seed: Song) -> ArtistFilter | None:
+    def _label_filter(
+        self, conn: psycopg.Connection, seed: Song, own_artist: str | None
+    ) -> ArtistFilter | None:
         """Whether a candidate's artist fits the seed's labels; None when nothing is
-        filtered (labels off, no tag file, the seed artist has no tags)."""
+        filtered (labels off, no tag file, the seed artist has no tags). `own_artist`:
+        the artist MBID on the seed's own index row, used when the seed has none (its
+        name may be shared by several MusicBrainz artists)."""
         if self._labels is None:
             return None
+        if seed.artist_mbid is None and (mbid := parse_uuid(own_artist)) is not None:
+            seed = seed.model_copy(update={"artist_mbid": mbid})
         outcome, seed_tags = self._labels.seed_tags(conn, seed)
         if seed_tags is None:
             log.info("label filter: %s for %r, nothing filtered", outcome, seed.artist)
