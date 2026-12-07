@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING
 
 import psycopg
 
+from kwamz_ml.item2vec.corpus import DEFAULT_CURATED_WEIGHT
 from kwamz_ml.item2vec.coverage import DEFAULT_BATCH, DEFAULT_TOP
 from kwamz_ml.item2vec.index import DEFAULT_INDEX_DIR, DEFAULT_WORKERS
 from kwamz_ml.item2vec.listeners import DEFAULT_COMPACT
@@ -52,7 +53,9 @@ def cmd_train(args: argparse.Namespace) -> None:
     from kwamz_ml.item2vec.train import default_version, save, train
 
     window = Window(_day(args.start) if args.start else None, _day(args.end) if args.end else None)
-    corpus = SessionCorpus(args.sessions, window)
+    corpus = SessionCorpus(
+        args.sessions, window, curated=args.curated or (), curated_weight=args.curated_weight
+    )
     params = TrainParams(
         min_count=args.min_count,
         window=args.window,
@@ -64,7 +67,7 @@ def cmd_train(args: argparse.Namespace) -> None:
         workers=args.workers,
         seed=args.seed,
     )
-    trained = train(corpus, params, args.version or default_version())
+    trained = train(corpus, params, args.version or default_version(corpus=corpus))
     folder = save(trained, args.models_dir)
     print(json.dumps(trained.meta["stats"]))
     print(f"saved {folder}")
@@ -195,7 +198,19 @@ def main(argv: list[str] | None = None) -> None:
     t.add_argument("sessions", nargs="+", type=Path, help="B1 output or sessions folder(s)")
     t.add_argument("--start", help="only sessions starting on/after this date (YYYY-MM-DD)")
     t.add_argument("--end", help="only sessions starting before this date (YYYY-MM-DD)")
-    t.add_argument("--version", help="model id (default item2vec-<today>)")
+    t.add_argument(
+        "--curated",
+        nargs="+",
+        type=Path,
+        help="curated sessions (MixesDB tracklists: data/mixesdb/<date>); never personal data",
+    )
+    t.add_argument(
+        "--curated-weight",
+        type=float,
+        default=DEFAULT_CURATED_WEIGHT,
+        help=f"how many times a curated session counts (default {DEFAULT_CURATED_WEIGHT:g})",
+    )
+    t.add_argument("--version", help="model id (default item2vec-<today>[_mixes[-wN]])")
     t.add_argument("--models-dir", type=Path, default=DEFAULT_MODELS_DIR)
     t.add_argument("--min-count", type=int, default=defaults.min_count)
     t.add_argument("--window", type=int, default=defaults.window)
