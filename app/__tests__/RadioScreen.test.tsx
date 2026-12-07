@@ -5,7 +5,7 @@ import { Linking } from "react-native";
 import { LICENCE_URL, MUSICBRAINZ_CREDIT } from "../src/components/MusicBrainzCredit";
 import { PlayerUnavailable } from "../src/player/types";
 import { RadioScreen } from "../src/screens/RadioScreen";
-import { FakePlayer, fakeApi, json, radio, renderScreen } from "../test-utils";
+import { FakePlayer, fakeApi, json, radio, renderScreen, song } from "../test-utils";
 
 async function setup(r = radio()) {
   const api = fakeApi({ [`GET /radios/${r.id}`]: () => json(r) });
@@ -20,6 +20,27 @@ test("shows all 20 tracks of the radio", async () => {
   expect(await screen.findByText(`Radio from ${r.seed_song.title}`)).toBeTruthy();
   for (const track of r.tracks) expect(screen.getByTestId(`track-${track.position}`)).toBeTruthy();
   expect(screen.getByText(/20 songs/)).toBeTruthy();
+});
+
+// Regression guard (no app change was needed): the API may now return a changed list on
+// reopen; opening a radio must never touch what the player is already playing.
+test("reopening a radio whose banned songs were replaced or dropped leaves playback alone", async () => {
+  const r = radio();
+  const reopened = { ...r, tracks: r.tracks.filter((t) => t.position !== 4) };
+  reopened.tracks[2] = { ...reopened.tracks[2], song: song("Replacement") };
+  const api = fakeApi({ [`GET /radios/${r.id}`]: () => json(reopened) });
+  const player = new FakePlayer();
+  player.queue = r.tracks.map((t) => t.song); // the old list, mid-queue
+  await renderScreen(<RadioScreen radioId={r.id} />, { api, player });
+
+  expect(await screen.findByText("Replacement")).toBeTruthy();
+  expect(screen.queryByText("Track 4")).toBeNull();
+  expect(screen.queryByTestId("track-19")).toBeNull();
+  expect(screen.getByText(/19 songs/)).toBeTruthy();
+  expect(player.load).not.toHaveBeenCalled();
+  expect(player.append).not.toHaveBeenCalled();
+  expect(player.pause).not.toHaveBeenCalled();
+  expect(player.queued()).toEqual(r.tracks.map((t) => t.song));
 });
 
 test("a radio filtered by MusicBrainz genre tags credits MusicBrainz", async () => {

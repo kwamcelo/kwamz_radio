@@ -85,8 +85,10 @@ export function RadioScreen({ radioId, onBack, onOpenRadio }: Props) {
     chain.flatMap((r) => r.tracks.map((t) => t.song)).filter((s) => !banned.includes(s.id));
 
   /**
-   * Queue every song on screen from `song` (default: the top) and play. Saved radios never
-   * change: banned songs are just left out of the queue, which keeps the radios' order.
+   * Queue every song on screen from `song` (default: the top) and play. Songs banned on
+   * this screen stay in the list and are just left out of the queue, which keeps the
+   * radios' order; the API replaces them the next time the radio is opened. Opening a
+   * radio never touches the player, so whatever is already playing carries on.
    */
   async function playFrom(song?: Song, chain: Radio[] = radios) {
     if (chain.length === 0) return;

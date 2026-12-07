@@ -2,6 +2,7 @@ import uuid
 from collections.abc import Callable
 
 import psycopg
+import pytest
 from fastapi.testclient import TestClient
 
 from kwamz_core.songs import SongId
@@ -170,7 +171,8 @@ def test_tracks_show_the_users_own_likes_and_bans(
     assert client.put(f"/bans/{banned}", headers=owner.headers).status_code == 204
     assert client.put(f"/likes/{banned}", headers=other.headers).status_code == 204
 
-    tracks = client.get(f"/radios/{radio['id']}", headers=owner.headers).json()["tracks"]
+    # the list: reopening the radio would replace the banned song
+    tracks = client.get("/radios", headers=owner.headers).json()[0]["tracks"]
 
     flags = {t["song"]["id"]: (t["liked"], t["banned"]) for t in tracks}
     assert flags[liked] == (True, False)
@@ -216,3 +218,253 @@ def test_list_shows_continuations_newest_first(
 
     assert [r["id"] for r in listed] == [second["id"], first["id"]]
     assert listed[0]["parent_radio_id"] == first["id"]
+
+
+# --- banned songs are replaced when a radio is reopened --------------------------------
+
+
+def ban(client: TestClient, user: User, song: str | SongId) -> None:
+    assert client.put(f"/bans/{song}", headers=user.headers).status_code == 204
+
+
+def reopen(client: TestClient, user: User, radio: dict) -> dict:
+    response = client.get(f"/radios/{radio['id']}", headers=user.headers)
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def first_left(catalog: list[SongId], count: int) -> Callable[[frozenset[SongId]], list[SongId]]:
+    """A generator output: the first `count` catalog songs not excluded."""
+    return lambda exclude: [s for s in catalog if s not in exclude][:count]
+
+
+def test_a_banned_track_is_replaced_in_place_on_reopen_and_saved(
+    client: TestClient, user: User, catalog: list[SongId]
+) -> None:
+    radio = create(client, user, catalog[0])
+    before = track_ids(radio)
+    ban(client, user, before[5])
+
+    reopened = reopen(client, user, radio)
+
+    after = track_ids(reopened)
+    assert [t["position"] for t in reopened["tracks"]] == list(range(20))
+    assert after[:5] + after[6:] == before[:5] + before[6:]  # nothing else moves
+    assert after[5] == str(catalog[20])  # new: the generator's next song, never the seed
+    assert not reopened["tracks"][5]["banned"]
+    assert reopen(client, user, radio) == reopened  # saved: the next reopen is the same
+    assert client.get("/radios", headers=user.headers).json() == [reopened]
+
+
+def test_several_bans_get_distinct_new_songs_never_banned_ones(
+    client: TestClient, user: User, catalog: list[SongId]
+) -> None:
+    radio = create(client, user, catalog[0])
+    before = track_ids(radio)
+    for i in (1, 7, 19):
+        ban(client, user, before[i])
+    ban(client, user, catalog[20])  # banned elsewhere: never a replacement
+
+    after = track_ids(reopen(client, user, radio))
+
+    assert [after[i] for i in (1, 7, 19)] == [str(c) for c in catalog[21:24]]
+    assert len(after) == len(set(after)) == 20
+    assert {i for i in range(20) if after[i] != before[i]} == {1, 7, 19}
+
+
+def test_a_banned_song_with_no_replacement_is_dropped(
+    client: TestClient, user: User, catalog: list[SongId], generator: FakeGenerator
+) -> None:
+    radio = create(client, user, catalog[0])
+    before = track_ids(radio)
+    ban(client, user, before[3])
+    ban(client, user, before[4])
+    generator.override = first_left(catalog, 1)  # one song for two bans: the first gets it
+
+    reopened = reopen(client, user, radio)
+
+    assert [t["position"] for t in reopened["tracks"]] == [*range(4), *range(5, 20)]
+    after = track_ids(reopened)
+    assert after[3] == str(catalog[20]) and before[4] not in after
+    assert reopen(client, user, radio) == reopened
+
+
+def test_songs_the_generator_should_not_have_returned_are_refused(
+    client: TestClient, user: User, catalog: list[SongId], generator: FakeGenerator
+) -> None:
+    radio = create(client, user, catalog[0])
+    before = track_ids(radio)
+    ban(client, user, before[2])
+    # the seed, a song already in the radio, the banned one itself
+    generator.override = lambda _: [catalog[0], uuid.UUID(before[9]), uuid.UUID(before[2])]
+
+    after = track_ids(reopen(client, user, radio))
+
+    assert after == before[:2] + before[3:]  # dropped
+
+
+def test_a_replacement_is_in_no_radio_of_the_chain(
+    client: TestClient, user: User, catalog: list[SongId]
+) -> None:
+    first = create(client, user, catalog[0])  # catalog 0-19
+    second = create(client, user, catalog[0], parent=first["id"])  # catalog 20-39
+    ban(client, user, track_ids(first)[5])
+    ban(client, user, track_ids(second)[5])
+
+    # neither the radio it continues nor the one continuing it
+    assert track_ids(reopen(client, user, first))[5] == str(catalog[40])
+    assert track_ids(reopen(client, user, second))[5] == str(catalog[41])
+
+
+def test_unbanned_radios_never_call_the_generator(
+    client: TestClient, user: User, catalog: list[SongId], generator: FakeGenerator
+) -> None:
+    radio = create(client, user, catalog[0])
+    ban(client, user, catalog[40])  # not in this radio
+    calls: list[frozenset[SongId]] = []
+    generator.override = lambda exclude: calls.append(exclude) or []
+
+    assert reopen(client, user, radio) == radio
+    assert calls == []
+
+
+def test_only_the_users_own_bans_count(
+    client: TestClient, new_user: Callable[[], User], catalog: list[SongId]
+) -> None:
+    owner, other = new_user(), new_user()
+    radio = create(client, owner, catalog[0])
+    ban(client, other, track_ids(radio)[4])
+
+    assert reopen(client, owner, radio) == radio
+
+
+def test_if_the_generator_fails_banned_songs_are_hidden_not_dropped(
+    client: TestClient, user: User, catalog: list[SongId], generator: FakeGenerator
+) -> None:
+    radio = create(client, user, catalog[0])
+    before = track_ids(radio)
+    ban(client, user, before[6])
+
+    def broken(_: frozenset[SongId]) -> list[SongId]:
+        raise RuntimeError("model unavailable")
+
+    generator.override = broken
+    assert track_ids(reopen(client, user, radio)) == before[:6] + before[7:]
+    generator.override = None  # back: now it is replaced, and saved
+    assert track_ids(reopen(client, user, radio))[6] == str(catalog[20])
+
+
+def test_without_a_generator_banned_songs_are_hidden_and_nothing_is_saved(
+    make_client: Callable[..., TestClient], user: User, catalog: list[SongId]
+) -> None:
+    radio = create(make_client(), user, catalog[0])
+    before = track_ids(radio)
+    client = make_client(generator=None, settings={"radio_generator": ""})
+    ban(client, user, before[6])
+
+    assert track_ids(reopen(client, user, radio)) == before[:6] + before[7:]
+    listed = client.get("/radios", headers=user.headers).json()[0]
+    assert track_ids(listed) == before
+
+
+def test_a_banned_seed_stays_at_the_top(
+    client: TestClient, user: User, catalog: list[SongId], generator: FakeGenerator
+) -> None:
+    ban(client, user, catalog[0])
+    generator.pool.insert(0, catalog[0])  # would be picked if the seed were replaced
+    radio = create(client, user, catalog[0])
+    calls: list[frozenset[SongId]] = []
+    generator.override = lambda exclude: calls.append(exclude) or []
+
+    reopened = reopen(client, user, radio)
+
+    assert reopened == radio  # the seed is shown, flagged banned, and kept
+    assert reopened["tracks"][0]["banned"] and calls == []
+
+
+def song_by(db: psycopg.Connection, artist: str) -> SongId:
+    row = db.execute(
+        "insert into songs (title, artist) values ('Other', %s) returning id", (artist,)
+    ).fetchone()
+    assert row is not None
+    return row[0]
+
+
+def test_replacements_follow_the_generators_order_with_no_artist_spacing(
+    client: TestClient,
+    user: User,
+    catalog: list[SongId],
+    generator: FakeGenerator,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    radio = create(client, user, catalog[0])  # every song by one artist
+    before = track_ids(radio)
+    ban(client, user, before[3])
+    ban(client, user, before[8])
+    # unusable songs (already in the radio, the seed) are skipped, the rest taken in order
+    in_radio = uuid.UUID(before[10])
+    generator.override = lambda _: [in_radio, catalog[33], catalog[0], catalog[31], catalog[32]]
+    asked: list[int] = []
+    generate = generator.generate
+    monkeypatch.setattr(
+        generator,
+        "generate",
+        lambda u, s, n, exclude: asked.append(n) or generate(u, s, n, exclude),
+    )
+
+    after = track_ids(reopen(client, user, radio))
+
+    # the same artist as their neighbours: replacements aren't spaced out
+    assert (after[3], after[8]) == (str(catalog[33]), str(catalog[31]))
+    assert asked == [2 + 10]  # a margin over the bans
+
+
+def test_a_replacement_is_in_no_sibling_radio(
+    client: TestClient,
+    user: User,
+    catalog: list[SongId],
+    generator: FakeGenerator,
+    db: psycopg.Connection,
+) -> None:
+    extra = [song_by(db, f"Extra {uuid.uuid4().hex[:6]}") for _ in range(15)]
+    a = create(client, user, catalog[0])  # catalog 0-19
+    b = create(client, user, catalog[0], parent=a["id"])  # catalog 20-39
+    # C also continues A (e.g. "keep going" on A again): catalog 40-49 and 10 extras
+    generator.override = lambda _: [*catalog[40:], *extra[:10]]
+    c = create(client, user, catalog[0], parent=a["id"])
+    generator.override = None
+    generator.pool += extra
+    ban(client, user, track_ids(b)[0])
+
+    new = track_ids(reopen(client, user, b))[0]
+
+    assert new == str(extra[10])  # not catalog[40], which is in sibling C
+    assert new not in set(track_ids(a)) | set(track_ids(c))
+
+
+def test_a_racing_reopen_that_replaced_the_song_first_wins(
+    client: TestClient,
+    user: User,
+    catalog: list[SongId],
+    generator: FakeGenerator,
+    db: psycopg.Connection,
+) -> None:
+    radio = create(client, user, catalog[0])
+    banned = track_ids(radio)[5]
+    ban(client, user, banned)
+
+    def racing(_: frozenset[SongId]) -> list[SongId]:
+        # another reopen swaps it while this one's generator runs
+        db.execute("delete from radio_tracks where radio_id = %s and position = 5", (radio["id"],))
+        db.execute(
+            "insert into radio_tracks (radio_id, position, song_id) values (%s, 5, %s)",
+            (radio["id"], catalog[45]),
+        )
+        return [catalog[20]]
+
+    generator.override = racing
+
+    after = track_ids(reopen(client, user, radio))
+
+    assert after[5] == str(catalog[45]) and str(catalog[20]) not in after
+    assert len(after) == 20

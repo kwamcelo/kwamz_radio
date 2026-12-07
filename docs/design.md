@@ -36,6 +36,7 @@ Monorepo: `app/` (Expo), `api/` (FastAPI), `ml/` (training + eval), `pipeline/` 
 
 - Seed: **exactly one song**, chosen via Apple Music catalog search (developer token; works for all users) or "Start radio from this" on any track.
 - Generated once as a **frozen list of 20 songs**, saved, replayable, tagged with `model_version` and `seed_strategy` (`direct` / `fallback_artist` / `fallback_similar_artist` / `fallback_genre` / `fallback_personal`).
+  - The one exception: when a radio is reopened, each song the user has banned since is replaced at its position by a new song from the current generator for the same seed (the seed itself at the top stays), and saved. A replacement may come from a newer model than the rest of the radio; the radio's `model_version` and `seed_strategy` are left as they were.
 - "Keep going" generates a **new continuation of 20** with the latest model; existing tracks never change.
 - Banned songs are skipped at playback time (the list itself is not modified).
 
@@ -66,7 +67,7 @@ Monorepo: `app/` (Expo), `api/` (FastAPI), `ml/` (training + eval), `pipeline/` 
 
 **Unknown seed fallback chain:** same artist (mean of known songs) → similar artists (ListenBrainz / Apple similar-artist data) → MusicBrainz sub-genre (Apple `genreNames` as backup), seeding with known songs sharing the most tags — not genre charts.
 
-**Retraining: batch only.** Re-ranker nightly, item2vec weekly. No in-session adaptation (radios are frozen). Every model version is kept for rollback/comparison.
+**Retraining: batch only.** Re-ranker nightly, item2vec weekly. No in-session adaptation (radios are frozen, except that banned songs are replaced on reopen). Every model version is kept for rollback/comparison.
 
 ## Evaluation
 
@@ -107,7 +108,7 @@ Monorepo: `app/` (Expo), `api/` (FastAPI), `ml/` (training + eval), `pipeline/` 
 | 5 | Raw events, labels at train time | Can reinterpret signals later without data loss |
 | 6 | ❤️ in-app + ➕ library with one-time warning | Clear semantics; Apple API cannot remove library items |
 | 7 | Two-stage model | Industry-standard; stages built/evaluated independently; room to add ALS or sequential models later |
-| 8 | Batch retraining, frozen radios | Reproducible radios; clean per-version comparison |
+| 8 | Batch retraining, frozen radios (banned songs replaced on reopen) | Reproducible radios; clean per-version comparison |
 | 9 | 20-song radios, single-song seeds | Simple v1 |
 | 10 | Fallback: artist → similar artist → MB sub-genre | Avoids refusing; MB tags are fine-grained |
 | 11 | FastAPI + Supabase + R2, no AWS yet | One language for API+ML, minimal ops, cheap; Docker keeps AWS migration easy |

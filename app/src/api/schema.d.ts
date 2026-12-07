@@ -252,7 +252,12 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Get Radio */
+        /**
+         * Get Radio
+         * @description A saved radio. Songs the user banned are replaced first, each at its own position,
+         *     by a new song from the generator for the same seed (saved, so the radio stays that
+         *     way); a banned song with no replacement is dropped. The seed at the top stays.
+         */
         get: operations["get_radio"];
         put?: never;
         post?: never;
