@@ -1574,6 +1574,7 @@
     },
     "/radios/{radio_id}": {
       "get": {
+        "description": "A saved radio. Songs the user banned are replaced first, each at its own position,\nby a new song from the generator for the same seed (saved, so the radio stays that\nway); a banned song with no replacement is dropped. The seed at the top stays.",
         "operationId": "get_radio",
         "parameters": [
           {
