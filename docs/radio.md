@@ -152,6 +152,20 @@ Dev only: with `DEV_TOOLS=1` on the API (never on a shared server), the app's se
 - A tester check is always two blind radios, `baseline` and `baseline_labels`, 10 new songs each, made as the tester: none of the owner's playlists, likes or bans.
 - Without `ITEM2VEC_LABELS_PATH`, tester checks are refused (409) before anything is saved.
 
+Testers, local and owner only (folder: `RADIO_CHECKS_DIR`, or `--folder`):
+
+```bash
+uv run python -m kwamz_api.radio_check_testers list [--names]
+uv run python -m kwamz_api.radio_check_testers delete [--yes]       # asks for the name
+uv run python -m kwamz_api.radio_check_testers delete --id <tester id> [--yes]
+```
+
+- `list`: each tester ID, its consent time and number of checks. Names only with `--names`.
+- `delete` removes a tester who withdraws: every consent with that name (case, extra spaces and Unicode forms don't matter, so someone who consented twice loses both IDs) and their check files. It asks for the name, so it stays out of shell history (`--first`/`--last` also work). Testers have no database rows: their radios are never saved.
+- It lists the matching IDs and asks first (two people can share a name), unless `--yes`. No match: exits 1. A damaged consent line holding the name goes too; other damaged lines are kept and counted.
+- `delete --id` removes one tester ID's checks, e.g. those `list` shows as "(no consent on file)" (a vote can rewrite a check after its consent is gone). Never `owner`.
+- `consent.jsonl` is rewritten last, through a new file and a rename, under the lock the API takes to add a consent. Safest with the API stopped.
+
 ## Radio check report
 
 Read-only, local:

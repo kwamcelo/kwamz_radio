@@ -99,6 +99,7 @@ Training, publish, coverage, the MusicBrainz dump and the index: [docs/data.md#i
 - **Banned songs replaced on reopen**: a ban never reorders a radio; next time the radio is opened, each banned song is swapped in place for the closest unused song to the seed.
 - **Radio checks** (dev only, `DEV_TOOLS=1`): blind side-by-side scoring of radio methods in the app; testers can score on the owner's phone.
 - **Radio check report**: `uv run python -m kwamz_api.radio_check_report` tallies saved checks.
+- **Radio check testers**: `uv run python -m kwamz_api.radio_check_testers list|delete` lists testers or deletes one by name or ID.
 
 ## Export imports
 

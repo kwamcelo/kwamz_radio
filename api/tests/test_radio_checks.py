@@ -1,5 +1,6 @@
 """Dev radio checks: blind radios per method, one vote per song, results in a local file."""
 
+import fcntl
 import hashlib
 import json
 from collections.abc import Callable, Mapping
@@ -7,8 +8,10 @@ from pathlib import Path
 from typing import Any
 from uuid import UUID, uuid4
 
+import psycopg
 import pytest
 from fastapi.testclient import TestClient
+from psycopg import sql
 
 from kwamz_api.generators.methods import (
     METHODS,
@@ -30,7 +33,7 @@ from kwamz_api.generators.seeds import (
     known,
     personal,
 )
-from kwamz_api.radio_checks import RadioChecks
+from kwamz_api.radio_checks import CONSENT_FILE, CONSENT_LOCK, RadioChecks
 from kwamz_core.radio import GeneratorDeps, RadioGenerator, RadioResult
 from kwamz_core.songs import Song, SongId
 
@@ -411,7 +414,7 @@ def test_a_testers_name_is_only_in_the_consent_file(
     assert (consent["first_name"], consent["last_name"]) == ("Ada", "Lovelace")
     assert consent["consent_sha256"] == hashlib.sha256(CONSENT.encode()).hexdigest()
     assert consent["consented_at"]
-    files = [p for p in folder.iterdir() if p.name != "consent.jsonl"]
+    files = [p for p in folder.iterdir() if p.name not in (CONSENT_FILE, CONSENT_LOCK)]
     assert [p.name for p in files] == [f"{check['id']}.json"]
     text = files[0].read_text()
     assert "Ada" not in text and "Lovelace" not in text
@@ -509,3 +512,67 @@ def test_without_the_label_method_no_tester_check_is_started(
     assert consent.status_code == check.status_code == 409
     assert "ITEM2VEC_LABELS_PATH" in consent.json()["detail"]
     assert not folder.exists()  # nothing saved, not even the name
+
+
+USER_TABLES = ("users", "radios", "radio_tracks", "events", "likes", "bans", "imports")
+
+
+def row_counts(db: psycopg.Connection) -> dict[str, int]:
+    counts = {}
+    for table in USER_TABLES:
+        query = sql.SQL("select count(*) from {}").format(sql.Identifier(table))
+        counts[table] = db.execute(query).fetchone()[0]  # type: ignore[index]
+    return counts
+
+
+def test_a_tester_check_writes_no_database_rows(
+    checks_client: Callable[..., TestClient],
+    user: User,
+    catalog: list[SongId],
+    db: psycopg.Connection,
+) -> None:
+    """So deleting a tester (radio_check_testers) never needs to touch the database."""
+    seed, *songs = catalog
+    client = checks_client(baseline=songs[0:15], baseline_labels=songs[5:20])
+    tester = add_tester(client, user)  # also signs the owner in (their users row)
+    before = row_counts(db)
+
+    response = create_for_tester(client, user, seed, tester)
+    voted = client.put(
+        f"/dev/radio-checks/{response.json()['id']}/votes/{songs[5]}",
+        json={"similar": True},
+        headers=user.headers,
+    )
+
+    assert response.status_code == 201 and voted.status_code == 200, voted.text
+    assert row_counts(db) == before
+
+
+def test_adding_a_tester_takes_the_consent_lock(
+    checks_client: Callable[..., TestClient],
+    user: User,
+    folder: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    client = checks_client(baseline=[], baseline_labels=[])
+    held: list[bool] = []
+    real_open = Path.open
+
+    def spy_open(self: Path, *args: Any, **kwargs: Any) -> Any:
+        if self.name == CONSENT_FILE:
+            # Another process trying the lock now must be refused.
+            with real_open(folder / CONSENT_LOCK) as f:
+                try:
+                    fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    held.append(False)
+                    fcntl.flock(f, fcntl.LOCK_UN)
+                except BlockingIOError:
+                    held.append(True)
+        return real_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", spy_open)
+    tester = add_tester(client, user)
+    monkeypatch.undo()
+
+    assert held == [True]
+    assert tester in (folder / CONSENT_FILE).read_text()
