@@ -45,6 +45,9 @@ class Personal:
 class FoundSeed:
     strategy: SeedStrategy
     vector: Vector
+    # The artist MBID on the seed's own index row, when the model knows the seed (even if
+    # a forced stand-in made the vector): for the label filter. Set by `LocalNeighbours`.
+    artist_mbid: str | None = None
 
 
 @dataclass
@@ -98,6 +101,13 @@ class SeedContext:
                 row = best.row
             self._own_row = row
         return self._own_row
+
+    def own_artist_mbid(self) -> str | None:
+        """The artist MBID on the seed's own row, if the model knows the seed."""
+        if (own := self.own_row()) is None:
+            return None
+        [item] = self.index.items([own])
+        return item.artist_mbid
 
     def own_rows(self) -> Rows:
         """Every row that is the seed: its own row plus any sharing its (or the seed's)

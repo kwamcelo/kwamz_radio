@@ -503,7 +503,7 @@ def test_a_normal_fallback_radio_uses_the_same_vector_as_before(
     found = LocalNeighbours(index).query_vector(db, seed, FALLBACKS)
 
     assert found is not None
-    strategy, vector = found
+    strategy, vector = found.strategy, found.vector
     assert strategy == "fallback_artist"
     expected = index.mean_vector(index.artist_rows(artist=f"Own Artist 0 {world.tag}"))
     np.testing.assert_array_equal(vector, expected)
@@ -565,7 +565,7 @@ def test_a_forced_stand_in_skips_a_seed_found_by_name(
     ctx = SeedContext(db, seed, index, FALLBACKS)
     measured = measure_stand_in(ctx, STAND_IN_FINDERS)
 
-    assert found is not None and found[0] == "direct"
+    assert found is not None and found.strategy == "direct"
     assert is_seed_itself(by_name.in_index)
     assert by_name.in_index not in STAND_IN_FINDERS
     assert ctx.own_row() == named
@@ -583,7 +583,7 @@ class SpyNeighbours(LocalNeighbours):
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        self.used: list[tuple[str, Any]] = []
+        self.used: list[FoundSeed] = []
 
     def query_vector(self, *args: Any, **kwargs: Any) -> Any:
         found = super().query_vector(*args, **kwargs)
@@ -633,7 +633,8 @@ def test_a_check_records_the_stand_in_its_radio_started_from(
     check = service.create(db, uuid.uuid4(), seed, 20, frozenset())
 
     radio = forced_radio(tmp_path / "checks", check)
-    [(strategy, vector)] = spies[0].used
+    [used] = spies[0].used
+    strategy, vector = used.strategy, used.vector
     assert radio["seed_strategy"] == strategy == "fallback_artist"
     assert radio["stand_in_closeness"] == round(cosine(c, vector), 4)
 
@@ -996,3 +997,109 @@ def test_the_floor_and_the_label_filter_work_together(
     assert result.model_version == f"item2vec-{world.tag}+hw2-floor10+labels"
     titles = [s.title for s in stored(db, result.tracks)]
     assert len(titles) == 6 and all(t.startswith("Fits ") for t in titles)
+
+
+# --- the label filter's seed artist from the seed's own index row ----------------------
+
+
+def label_world(world: World) -> tuple[str, str, str, int]:
+    """Fitting and other neighbours, and a seed row whose artist only the index knows
+    by MBID."""
+    seed_artist, fits, other = (str(uuid.uuid4()) for _ in range(3))
+    a = direction(world.rng)
+    world.cluster("Fits", a, 5, noise=0.3, artist_mbid=fits)
+    world.cluster("Other", a, 5, noise=0.3, artist_mbid=other)
+    seed_row = world.item("Seed", "Seed Artist", a, artist_mbid=seed_artist)
+    return seed_artist, fits, other, seed_row
+
+
+def label_tags(
+    seed_artist: str, fits: str, other: str, names: dict[str, str] | None = None
+) -> LabelFilter:
+    """No unique names by default: like "The Internet" (two MusicBrainz artists), the
+    seed artist can't be found by name."""
+    vectors = {seed_artist: {"reggaeton": 1.0}, fits: {"reggaeton": 2.0}, other: {"afrobeats": 1.0}}
+    return LabelFilter(ArtistTags(vectors, names or {}), 0.15)
+
+
+@pytest.mark.parametrize("found_by", ["apple_id", "mbid", "name"])
+def test_a_seed_without_an_artist_mbid_is_filtered_by_its_index_rows_artist(
+    world: World, pool: ConnectionPool, db: psycopg.Connection, found_by: str
+) -> None:
+    seed_artist, fits, other, seed_row = label_world(world)
+    item = world.items[seed_row]
+    ids = {
+        "apple_id": {"apple_id": item["apple_id"]},
+        # linked to the model's recording earlier, but never to its artist
+        "mbid": {"apple_id": f"x-{world.tag}", "mbid": item["mbid"]},
+        "name": {"apple_id": f"x-{world.tag}"},
+    }[found_by]
+    seed = world.app_song("Seed", "Seed Artist", **ids)
+    assert seed.artist_mbid is None
+    labels = label_tags(seed_artist, fits, other)
+    gen = world.generator(pool, fill=NoFill(), labels=labels, candidates=50)
+
+    result = gen.generate(uuid.uuid4(), seed)
+
+    assert result.seed_strategy == "direct"
+    assert result.model_version.endswith("+labels")
+    titles = [s.title for s in stored(db, result.tracks)]
+    assert len(titles) == 5 and all(t.startswith("Fits ") for t in titles)
+
+
+def test_a_seeds_own_artist_mbid_still_comes_first(
+    world: World, pool: ConnectionPool, db: psycopg.Connection
+) -> None:
+    seed_artist, fits, other, seed_row = label_world(world)
+    # The app says the seed is by `other`: that wins over the index row's artist.
+    seed = world.app_song(
+        "Seed", "Seed Artist", apple_id=world.items[seed_row]["apple_id"], artist_mbid=other
+    )
+    labels = label_tags(seed_artist, fits, other)
+    gen = world.generator(pool, fill=NoFill(), labels=labels, candidates=50)
+
+    result = gen.generate(uuid.uuid4(), seed)
+
+    assert result.model_version.endswith("+labels")
+    titles = [s.title for s in stored(db, result.tracks)]
+    assert len(titles) == 5 and all(t.startswith("Other ") for t in titles)
+
+
+@pytest.mark.parametrize("unique_name", [False, True])
+def test_a_seed_the_model_doesnt_know_is_still_found_by_name_only(
+    world: World, pool: ConnectionPool, db: psycopg.Connection, unique_name: bool
+) -> None:
+    seed_artist, fits, other, _ = label_world(world)
+    # Not in the model (another title): the radio starts from its artist's songs.
+    seed = world.app_song("New Single", "Seed Artist", apple_id=f"new-{world.tag}")
+    names = {f"seed artist {world.tag}": seed_artist} if unique_name else None
+    labels = label_tags(seed_artist, fits, other, names)
+    gen = world.generator(pool, fill=NoFill(), labels=labels, candidates=50)
+
+    result = gen.generate(uuid.uuid4(), seed)
+
+    assert result.seed_strategy == "fallback_artist"
+    titles = [s.title for s in stored(db, result.tracks)]
+    if unique_name:  # as before: found by its unique name
+        assert result.model_version.endswith("+labels")
+        # "Seed" is another song by the seed's artist here, so it fits too
+        assert not any(t.startswith("Other ") for t in titles)
+        assert sum(t.startswith("Fits ") for t in titles) == 5
+    else:  # as before: not found, nothing filtered
+        assert not result.model_version.endswith("+labels")
+        assert any(t.startswith("Other ") for t in titles)
+
+
+def test_a_forced_stand_in_filters_by_the_seed_rows_artist_but_never_uses_its_vector(
+    world: World, db: psycopg.Connection, tmp_path: Path
+) -> None:
+    seed_artist, _, _, seed_row = label_world(world)
+    other_song = world.item("Other Song", "Seed Artist", direction(world.rng))
+    seed = world.app_song("Seed", "Seed Artist", apple_id=world.items[seed_row]["apple_id"])
+    index = SongIndex.load(write_index(tmp_path / "index", world.items, world.vectors))
+
+    found = LocalNeighbours(index, finders=stand_in.FINDERS).query_vector(db, seed, FALLBACKS)
+
+    assert found is not None and found.strategy == "fallback_artist"
+    np.testing.assert_array_equal(found.vector, index.vector(other_song))
+    assert found.artist_mbid == seed_artist

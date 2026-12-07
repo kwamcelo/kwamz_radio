@@ -70,7 +70,7 @@ With `ITEM2VEC_DISCOVERY_MIN_LISTENERS=10`, only songs at least 10 distinct List
 
 - **Rule:** only genre tags count, minus the broad ones (`lookups.GENERIC_TAGS`: hip hop, pop, electronic, rock, dance); a tag ending in another genre ("deep house") also counts half as that genre ("house"). A candidate is kept when the cosine between its artist's tag votes and the seed artist's is at least `ITEM2VEC_LABELS_MIN_SIMILARITY` (0.15).
 - Candidates whose artist has no tags are kept (most small artists have none). A seed artist without tags filters nothing.
-- The seed artist is its MBID, else the one the database has for its name; only when neither gives one, the one MusicBrainz artist with exactly that name (a collaboration credit like "A & B" matches none).
+- The seed artist is its MBID, else, when the model knows the seed (local index, even for a forced stand-in), the artist on its own index row, else the one the database has for its name; only when neither gives one, the one MusicBrainz artist with exactly that name (a collaboration credit like "A & B" matches none).
 - Songs without an Apple ID are filtered before Apple search, so no lookups are spent on them.
 - **Where it's on:** the `*_labels` radio methods, and normal radios only with `ITEM2VEC_LABELS=true` (off by default). It needs `ITEM2VEC_LABELS_PATH`; without it (or if the file is missing) nothing is filtered, with a warning.
 - When it runs, `model_version` ends in `+labels`, the app shows the MusicBrainz credit with the radio, and a short radio stays short: no fill from the dummy.

@@ -33,6 +33,7 @@ from kwamz_api.generators.lookups import parse_uuid
 from kwamz_api.generators.seeds import (
     DEFAULT_FINDERS,
     Fallbacks,
+    FoundSeed,
     Personal,
     SeedContext,
     SeedFinder,
@@ -85,7 +86,10 @@ class Neighbours(Protocol):
         seed: Song,
         fallbacks: Fallbacks,
         user_id: UUID | None = None,
-    ) -> tuple[SeedStrategy, Vector] | None: ...
+    ) -> FoundSeed | None:
+        """The query vector for a seed: its own, else a fallback. On the local index it
+        also carries the seed's artist MBID from its own row (`FoundSeed.artist_mbid`)."""
+        ...
 
     def nearest(
         self, conn: psycopg.Connection, vector: Vector, exclude: frozenset[SongId], k: int
@@ -137,7 +141,7 @@ class PgNeighbours:
         seed: Song,
         fallbacks: Fallbacks,
         user_id: UUID | None = None,
-    ) -> tuple[SeedStrategy, Vector] | None:
+    ) -> FoundSeed | None:
         direct = _vector(
             _scalar(
                 conn,
@@ -146,7 +150,7 @@ class PgNeighbours:
             )
         )
         if direct is not None:
-            return "direct", direct
+            return FoundSeed("direct", direct)
 
         artist_mbid = seed.artist_mbid or lookups.artist_mbid_by_name(conn, seed.artist)
         same_artist = _vector(
@@ -159,17 +163,18 @@ class PgNeighbours:
             )
         )
         if same_artist is not None:
-            return "fallback_artist", same_artist
+            return FoundSeed("fallback_artist", same_artist)
 
         if artist_mbid is not None:
             limit = fallbacks.artists
-            for strategy, artists in (
+            steps: tuple[tuple[SeedStrategy, list[UUID]], ...] = (
                 ("fallback_similar_artist", lookups.similar_artists(conn, artist_mbid, limit)),
                 ("fallback_genre", lookups.artists_sharing_tags(conn, artist_mbid, limit)),
-            ):
+            )
+            for strategy, artists in steps:
                 mean = self._artists_mean(conn, artists)
                 if mean is not None:
-                    return strategy, mean  # type: ignore[return-value]
+                    return FoundSeed(strategy, mean)
 
         if genres := lookups.apple_genres(seed):
             by_genre = _vector(
@@ -187,7 +192,7 @@ class PgNeighbours:
                 )
             )
             if by_genre is not None:
-                return "fallback_genre", by_genre
+                return FoundSeed("fallback_genre", by_genre)
         return None
 
     @staticmethod
@@ -285,9 +290,11 @@ class LocalNeighbours:
         seed: Song,
         fallbacks: Fallbacks,
         user_id: UUID | None = None,
-    ) -> tuple[SeedStrategy, Vector] | None:
-        found = find_seed(self._context(conn, seed, fallbacks, user_id), self.finders)
-        return (found.strategy, found.vector) if found is not None else None
+    ) -> FoundSeed | None:
+        ctx = self._context(conn, seed, fallbacks, user_id)
+        if (found := find_seed(ctx, self.finders)) is None:
+            return None
+        return replace(found, artist_mbid=ctx.own_artist_mbid())
 
     def measure_stand_in(
         self,
