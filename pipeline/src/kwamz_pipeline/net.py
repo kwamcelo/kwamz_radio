@@ -6,7 +6,7 @@ from collections.abc import Callable
 import httpx
 
 # Generic on purpose: no personal names, emails or account links.
-USER_AGENT = "kwamz-radio-pipeline/0.1.0 ( open-data ingestion )"
+USER_AGENT = "music-radio-research/0.1 ( open-data ingestion )"
 
 
 def make_client(
