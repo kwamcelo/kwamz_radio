@@ -90,6 +90,13 @@ def test_retries_give_up_eventually() -> None:
         mb.artist(new_mbid())
 
 
+def test_similar_artists_listed_twice_are_kept_once_with_the_best_score() -> None:
+    a, b = new_mbid(), new_mbid()
+    doc = lb_similar("x", [(a, "A", 5), (b, "B", 7), (a, "A", 9)])
+    lb = ListenBrainzSimilar(client(lambda _: httpx.Response(200, json=doc)), no_wait())
+    assert [(s.mbid, s.score) for s in lb.similar(new_mbid())] == [(a, 9.0), (b, 7.0)]
+
+
 def test_dropped_connections_are_retried_with_backoff() -> None:
     attempts: list[int] = []
 

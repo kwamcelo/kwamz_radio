@@ -110,7 +110,11 @@ class ListenBrainzSimilar(_Api):
             name = item.get("name")
             found.append(SimilarArtist(other, name if isinstance(name, str) else "", float(score)))
         found.sort(key=lambda s: -s.score)
-        return found
+        # The reply can list an artist twice; keep its best score (the first, once sorted).
+        best: dict[str, SimilarArtist] = {}
+        for s in found:
+            best.setdefault(s.mbid, s)
+        return list(best.values())
 
 
 @dataclass(slots=True)
