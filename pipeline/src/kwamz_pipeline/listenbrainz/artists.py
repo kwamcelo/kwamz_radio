@@ -1,9 +1,12 @@
 """Artist metadata into `artists` / `similar_artists`.
 
-- MusicBrainz artist lookup: name + tags (fine-grained, community-voted sub-genres).
+- MusicBrainz name + tags (fine-grained, community-voted sub-genres): from the local
+  dump (`DumpArtists`: `artist_tags.parquet`, names of untagged artists from the model
+  index), or from the MusicBrainz API (`MusicBrainz`), which refuses our generic
+  User-Agent (it wants contact details), so the dump is the way to use.
 - ListenBrainz Labs similar artists (CC0, from co-listening sessions).
 
-Both APIs are called at most once per second. Each artist is committed on its own, and
+APIs are called at most once per second. Each artist is committed on its own, and
 artists already fetched are skipped, so an interrupted run can just be restarted.
 """
 
@@ -11,14 +14,18 @@ import logging
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
-from typing import Any
+from pathlib import Path
+from typing import Any, Protocol
 
 import httpx
 import psycopg
+import pyarrow.compute as _pc
+import pyarrow.parquet as pq
 
 from kwamz_pipeline.net import RateLimiter
 
 log = logging.getLogger(__name__)
+pc: Any = _pc
 
 MB_ARTIST_URL = "https://musicbrainz.org/ws/2/artist/{mbid}"
 LB_SIMILAR_URL = "https://labs.api.listenbrainz.org/similar-artists/json"
@@ -88,6 +95,56 @@ class MusicBrainz(_Api):
         return ArtistInfo(mbid=mbid, name=doc["name"], tags=[name for _, name in tags])
 
 
+class ArtistSource(Protocol):
+    def artist(self, mbid: str) -> ArtistInfo | None: ...
+
+
+class DumpArtists:
+    """Names and tags from the MusicBrainz dump's `artist_tags.parquet` (every tag with
+    more up than down votes, most-voted first). An artist with no tags there gets its
+    name from `names`, the model index's items.parquet: the shortest credit carrying its
+    MBID (the solo credit, not "A & B"), and no tags. None for an artist in neither."""
+
+    def __init__(self, tags: dict[str, ArtistInfo], names: dict[str, str]) -> None:
+        self._tags = tags
+        self._names = names
+
+    @classmethod
+    def load(cls, tags_path: Path, names_path: Path | None = None) -> "DumpArtists":
+        table = pq.read_table(tags_path, columns=["artist_mbid", "artist", "tag", "votes"])
+        table = table.sort_by([("artist_mbid", "ascending"), ("votes", "descending"),
+                               ("tag", "ascending")])  # fmt: skip
+        tags: dict[str, ArtistInfo] = {}
+        for mbid, name, tag in zip(
+            table["artist_mbid"].to_pylist(),
+            table["artist"].to_pylist(),
+            table["tag"].to_pylist(),
+            strict=True,
+        ):
+            info = tags.get(mbid)
+            if info is None:
+                tags[mbid] = info = ArtistInfo(mbid=mbid, name=name, tags=[])
+            info.tags.append(tag)
+        names: dict[str, str] = {}
+        if names_path is not None:
+            items = pq.read_table(names_path, columns=["artist_mbid", "artist"])
+            items = items.filter(
+                pc.and_(pc.is_valid(items["artist_mbid"]), pc.is_valid(items["artist"]))
+            )
+            for mbid, name in zip(
+                items["artist_mbid"].to_pylist(), items["artist"].to_pylist(), strict=True
+            ):
+                if mbid not in tags and (mbid not in names or len(name) < len(names[mbid])):
+                    names[mbid] = name
+        return cls(tags, names)
+
+    def artist(self, mbid: str) -> ArtistInfo | None:
+        if (info := self._tags.get(mbid)) is not None:
+            return info
+        name = self._names.get(mbid)
+        return ArtistInfo(mbid=mbid, name=name, tags=[]) if name else None
+
+
 class ListenBrainzSimilar(_Api):
     def similar(self, mbid: str) -> list[SimilarArtist]:
         doc = self.get_json(LB_SIMILAR_URL, {"artist_mbids": mbid, "algorithm": LB_ALGORITHM})
@@ -118,7 +175,7 @@ class ArtistIngestStats:
 def ingest_artists(
     conn: psycopg.Connection,
     mbids: Iterable[str],
-    mb: MusicBrainz,
+    mb: ArtistSource,
     lb: ListenBrainzSimilar,
     *,
     refresh: bool = False,

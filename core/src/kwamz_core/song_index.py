@@ -389,6 +389,14 @@ class SongIndex:
             return np.empty(0, dtype=np.int64)
         return np.flatnonzero(pc.fill_null(hit, False).to_numpy(zero_copy_only=False))
 
+    def artists_rows(self, artist_mbids: Iterable[str]) -> Rows:
+        """Every model song whose (first credited) artist is one of these MBIDs."""
+        wanted = pa.array(sorted(set(artist_mbids)), pa.string())
+        if len(wanted) == 0:
+            return np.empty(0, dtype=np.int64)
+        hit = pc.is_in(self._items["artist_mbid"], value_set=wanted)
+        return np.flatnonzero(pc.fill_null(hit, False).to_numpy(zero_copy_only=False))
+
     def genre_rows(self, genres: Sequence[str]) -> Rows:
         """Playable songs sharing the most of these Apple genres with the seed (all of
         them equally: never ranked by popularity)."""
@@ -442,14 +450,19 @@ class SongIndex:
         return stacked.mean(axis=0).astype(np.float32)
 
     def nearest(
-        self, vector: Vector, k: int, exclude: Rows | None = None
+        self, vector: Vector, k: int, exclude: Rows | None = None, within: Rows | None = None
     ) -> list[tuple[int, float]]:
         """The k playable songs closest to `vector` (cosine), best first, as (row,
-        similarity), never a row in `exclude`."""
+        similarity), never a row in `exclude`; with `within`, only rows in it."""
         norm = float(np.linalg.norm(vector))
         if norm == 0 or k <= 0 or len(self._playable) == 0:
             return []
         sims = self._unit @ (np.asarray(vector, dtype=np.float32) / norm)
+        if within is not None:
+            at, inside = self._positions(np.asarray(within, dtype=np.int64))
+            allowed = np.zeros(len(sims), dtype=bool)
+            allowed[at[inside]] = True
+            sims[~allowed] = -np.inf
         if exclude is not None and len(exclude):
             at, inside = self._positions(np.asarray(exclude))
             sims[at[inside]] = -np.inf

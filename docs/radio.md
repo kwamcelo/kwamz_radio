@@ -133,6 +133,8 @@ Bans never reorder or steer a radio. A song banned while its radio is open stays
 | `baseline_labels`, `stand_in_labels`, `stand_in_personal_labels` | The above with the label filter on. Need `ITEM2VEC_LABELS_PATH`, whatever `ITEM2VEC_LABELS` says. |
 | `baseline_floor10` | `baseline` with the trust floor at 10 listeners. Needs a current `listeners.parquet`. |
 | `baseline_replays` | `baseline` with [replays](#replays-count-as-likes-owner-only) on. Owner only; needs the local index and `replays.json`. |
+| `similar_artists` | `baseline`, but only songs by the seed artist's similar artists (ListenBrainz's `similar_artists` merged with Apple's list, matched to the model through their top songs' Apple IDs; the seed's own artist left out), closest to the seed first. Short radios stay short. Needs the local index. |
+| `old_dummy` | The pre-item2vec radio (`dummy-v1`): the seed artist's songs, then similar artists' Apple top songs, then charts. Only to compare against. |
 
 - A **forced stand-in** (`forced_stand_in`) skips the finders marked `@finds_seed_itself`, so even a seed the model knows gets a stand-in, never built from any index row that is the seed (same MBID, Apple ID or ISRC, or a copy by title and artist). Needs the local index; `stand_in_personal` also needs `ITEM2VEC_PERSONAL_*`.
 - A forced radio's check entry has `stand_in_closeness`: the cosine of the stand-in to the seed's real vector (null when the model doesn't know the seed), and a null `seed_strategy` if no stand-in was found. For a seed the model doesn't know, baseline and stand-in radios are built the same way, so they look alike.
