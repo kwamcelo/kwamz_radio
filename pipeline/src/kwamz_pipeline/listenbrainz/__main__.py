@@ -175,7 +175,13 @@ def cmd_sessions(args: argparse.Namespace) -> None:
 def cmd_artists(args: argparse.Namespace) -> None:
     import psycopg
 
-    from kwamz_pipeline.listenbrainz.artists import ListenBrainzSimilar, MusicBrainz, ingest_artists
+    from kwamz_pipeline.listenbrainz.artists import (
+        ArtistSource,
+        DumpArtists,
+        ListenBrainzSimilar,
+        MusicBrainz,
+        ingest_artists,
+    )
     from kwamz_pipeline.net import make_client
 
     counts = pq.read_table(args.counts).to_pylist()
@@ -184,9 +190,10 @@ def cmd_artists(args: argparse.Namespace) -> None:
     if not db_url:
         sys.exit("DATABASE_URL is not set")
     with make_client() as http, psycopg.connect(db_url) as conn:
-        stats = ingest_artists(
-            conn, mbids, MusicBrainz(http), ListenBrainzSimilar(http), refresh=args.refresh
+        source: ArtistSource = (
+            DumpArtists.load(args.mb_tags, args.names) if args.mb_tags else MusicBrainz(http)
         )
+        stats = ingest_artists(conn, mbids, source, ListenBrainzSimilar(http), refresh=args.refresh)
     print(json.dumps({"artists_requested": len(mbids), **asdict(stats)}, indent=2))
 
 
@@ -275,6 +282,15 @@ def main(argv: list[str] | None = None) -> None:
     p.add_argument("--top", type=int, default=50_000, help="most-listened artists to fetch")
     p.add_argument("--min-listens", type=int, default=1)
     p.add_argument("--refresh", action="store_true", help="refetch artists already done")
+    p.add_argument(
+        "--mb-tags",
+        type=Path,
+        help="MusicBrainz names + tags from this artist_tags.parquet instead of the API",
+    )
+    p.add_argument(
+        "--names", type=Path, help="with --mb-tags: items.parquet of a model index, for the"
+        " names of artists without tags",
+    )  # fmt: skip
     p.set_defaults(func=cmd_artists)
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")

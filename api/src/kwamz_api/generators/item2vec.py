@@ -47,6 +47,7 @@ from collections import Counter
 from collections.abc import Sequence
 from functools import cache
 from pathlib import Path
+from typing import Protocol
 from uuid import UUID
 
 import psycopg
@@ -190,13 +191,37 @@ def reranker_version(settings: Item2VecSettings, has_listeners: bool = True) -> 
 
 
 def radio_version(
-    base: str, *, labels: bool = False, discogs: bool = False, replays: bool = False
+    base: str,
+    *,
+    labels: bool = False,
+    discogs: bool = False,
+    replays: bool = False,
+    scope: str | None = None,
 ) -> str:
     """The model and re-ranker (`base`), then what else shaped this radio, always in
     this order: e.g. 'item2vec-2026-12-02+hw2-floor10+labels+replays'. The label filter
-    is 'labels-dc' when Discogs styles were loaded as the fallback (`discogs`)."""
-    steps = (("labels-dc" if discogs else "labels", labels), ("replays", replays))
+    is 'labels-dc' when Discogs styles were loaded as the fallback (`discogs`); an
+    artist scope (`ArtistScope.version`, e.g. 'similar') comes last."""
+    steps = (
+        ("labels-dc" if discogs else "labels", labels),
+        ("replays", replays),
+        (scope or "", scope is not None),
+    )
     return base + "".join(f"+{name}" for name, on in steps if on)
+
+
+class ArtistScope(Protocol):
+    """Limits a radio to songs by some artists (a radio method's, e.g. similar artists).
+    Candidates then come only from those artists, and a short radio stays short."""
+
+    version: str  # added to model_version, e.g. 'similar'
+
+    def artists(
+        self, conn: psycopg.Connection, seed: Song, own_artist: str | None
+    ) -> frozenset[str]:
+        """The artist MBIDs this seed's radio may use (empty: none). `own_artist`: the
+        artist MBID on the seed's own index row, when the model knows the seed."""
+        ...
 
 
 def trusted(c: Candidate, min_listeners: int) -> bool:
@@ -448,8 +473,10 @@ class Item2VecGenerator:
         neighbours: Neighbours | None = None,
         labels: LabelFilter | None = None,
         replays: OwnerReplays | None = None,
+        scope: ArtistScope | None = None,
     ) -> None:
         self._pool: ConnectionPool = deps.pool
+        self._scope = scope
         self._settings = settings or Item2VecSettings()
         self._labels = labels or (labels_from(self._settings) if self._settings.labels else None)
         # Charts are what everyone plays: never the way to fill a discovery radio.
@@ -497,7 +524,7 @@ class Item2VecGenerator:
         strategy: SeedStrategy | None = None
         query: FoundSeed | None = None
         picked: list[Candidate] = []
-        filtered = False  # by the label filter
+        filtered = False  # by the label filter or an artist scope
         s = self._settings
         exclude = exclude | {seed.id}
         with self._pool.connection() as conn:
@@ -508,15 +535,21 @@ class Item2VecGenerator:
                 strategy, vector = query.strategy, query.vector
                 keep = self._label_filter(conn, seed, query.artist_mbid)
                 affinity, replayed = self._affinity(conn, user_id)
+                labelled = keep is not None
+                artists: frozenset[str] | None = None
+                if self._scope is not None:
+                    artists = self._scope.artists(conn, seed, query.artist_mbid)
+                    keep = _both(keep, artists)
                 filtered = keep is not None
                 version = self.version = radio_version(
                     base,
-                    labels=filtered,
-                    discogs=filtered and self._labels is not None and self._labels.uses_discogs,
+                    labels=labelled,
+                    discogs=labelled and self._labels is not None and self._labels.uses_discogs,
                     replays=replayed,
+                    scope=self._scope.version if self._scope is not None else None,
                 )
                 candidates = _kept(
-                    keep, self._neighbours.nearest(conn, vector, exclude, s.candidates)
+                    keep, self._neighbours.nearest(conn, vector, exclude, s.candidates, artists)
                 )
                 # Once per radio: the widened pass below reuses what Apple search found.
                 budget = wait_for(s.apple_search_budget_s)
@@ -527,14 +560,16 @@ class Item2VecGenerator:
                 if len(ranked) < n and s.widen_to > s.candidates:
                     # Too few close songs left (bans, a strict method): look further down.
                     candidates = _kept(
-                        keep, self._neighbours.nearest(conn, vector, exclude, s.widen_to)
+                        keep,
+                        self._neighbours.nearest(conn, vector, exclude, s.widen_to, artists),
                     )
                     ranked = rerank(seed, [*candidates, *found], affinity, s, n)
                 by_id = {c.id: c for c in [*candidates, *found]}
                 picked = self._neighbours.store(conn, [by_id[i] for i in ranked])
                 picked = _unique(picked, exclude)
         tracks = [c.id for c in picked]
-        # A radio the label filter made short stays short: the fill isn't filtered.
+        # A radio the label filter or a scope made short stays short: the fill isn't
+        # filtered.
         if len(tracks) < n and not filtered:
             tracks = self._fill_up(user_id, seed, n, exclude, picked)
         # Nothing in item2vec space to go on: the radio is the dummy's, which starts from
@@ -620,6 +655,14 @@ class Item2VecGenerator:
             for a in positive.keys() | bans.keys()
         }
         return affinity, bool(keys)
+
+
+def _both(keep: ArtistFilter | None, artists: frozenset[str]) -> ArtistFilter:
+    """The label filter (if any) and the scope's artists."""
+    if keep is None:
+        return lambda artist_mbid: artist_mbid in artists
+    labels = keep
+    return lambda artist_mbid: artist_mbid in artists and labels(artist_mbid)
 
 
 def _kept(keep: ArtistFilter | None, candidates: list[Candidate]) -> list[Candidate]:

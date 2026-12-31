@@ -1,13 +1,17 @@
 import uuid
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 import httpx
 import psycopg
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from kwamz_pipeline.listenbrainz.artists import (
     LB_SIMILAR_URL,
+    DumpArtists,
     ListenBrainzSimilar,
     MusicBrainz,
     ingest_artists,
@@ -63,6 +67,29 @@ def test_musicbrainz_artist_tags_are_ordered_by_votes() -> None:
     info = MusicBrainz(client(handler), no_wait()).artist(mbid)
     assert info is not None
     assert (info.name, info.tags) == ("Slowdive", ["dream pop", "shoegaze", "rock"])
+
+
+def test_dump_artists_tags_by_votes_and_names_for_untagged_artists(tmp_path: Path) -> None:
+    tags = tmp_path / "artist_tags.parquet"
+    pq.write_table(pa.table({
+        "artist_mbid": ["a1", "a1", "a1"], "artist": ["Odeal"] * 3,
+        "name_unique": [True] * 3, "tag": ["uk", "afroswing", "r&b"],
+        "votes": [1, 3, 1], "genre": [False, True, True],
+    }), tags)  # fmt: skip
+    items = tmp_path / "items.parquet"
+    pq.write_table(pa.table({
+        "artist_mbid": ["a2", "a2", "a1", None], "artist": ["WSTRN & Odeal", "WSTRN", "x", "y"],
+    }), items)  # fmt: skip
+
+    dump = DumpArtists.load(tags, items)
+
+    odeal = dump.artist("a1")
+    assert odeal is not None and odeal.name == "Odeal"
+    assert odeal.tags == ["afroswing", "r&b", "uk"]  # most votes first, then by name
+    wstrn = dump.artist("a2")
+    assert wstrn is not None and (wstrn.name, wstrn.tags) == ("WSTRN", [])
+    assert dump.artist("nope") is None
+    assert DumpArtists.load(tags).artist("a2") is None  # no names file
 
 
 def test_musicbrainz_unknown_artist_is_none() -> None:

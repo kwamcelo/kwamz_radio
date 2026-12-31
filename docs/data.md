@@ -63,7 +63,8 @@ DATABASE_URL="$SUPABASE_DB_URL" uv run python -m kwamz_pipeline.listenbrainz art
 ```
 
 - `spark --pieces N` stops after N pieces; `--no-upload` skips uploading the compact copy; `--url` takes an exact spark archive.
-- `artists` fetches MusicBrainz tags (most-voted first, into `artists.mb_tags`) and ListenBrainz Labs similar artists (into `similar_artists`) for the most-listened artists. Each API is called at most once a second, so 50,000 artists take about a day. Artists already fetched are skipped, so an interrupted run can be restarted (`--refresh` refetches everything).
+- `artists` fills MusicBrainz tags (most-voted first, into `artists.mb_tags`) and ListenBrainz Labs similar artists (into `similar_artists`) for the most-listened artists. Each API is called at most once a second; artists already fetched are skipped, so an interrupted run can be restarted (`--refresh` refetches everything).
+  - **Use the dump for MusicBrainz:** `--mb-tags data/musicbrainz/<dump>/artist_tags.parquet --names data/item2vec-index/<version>/items.parquet`. The MusicBrainz API refuses our generic User-Agent (it wants contact details); with these, names and tags come from the dump (untagged artists get the shortest credit carrying their MBID from the index) and only ListenBrainz is called: 50,000 artists in about 14 hours.
 - The older `download` + `sessions` commands still work on a JSON listens dump, but keep only the few client-submitted MBIDs. `sessions` refuses to upload or delete the dump when under half of its lines were kept (`--min-kept`), and stops after the first million lines if none is usable.
 
 **Owner's real run** (not automated):

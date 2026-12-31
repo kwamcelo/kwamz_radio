@@ -92,8 +92,16 @@ class Neighbours(Protocol):
         ...
 
     def nearest(
-        self, conn: psycopg.Connection, vector: Vector, exclude: frozenset[SongId], k: int
-    ) -> list[Candidate]: ...
+        self,
+        conn: psycopg.Connection,
+        vector: Vector,
+        exclude: frozenset[SongId],
+        k: int,
+        artists: frozenset[str] | None = None,
+    ) -> list[Candidate]:
+        """The k nearest playable songs; with `artists`, only songs whose (first credited)
+        artist MBID is one of them."""
+        ...
 
     def searched(
         self,
@@ -212,7 +220,12 @@ class PgNeighbours:
         )
 
     def nearest(
-        self, conn: psycopg.Connection, vector: Vector, exclude: frozenset[SongId], k: int
+        self,
+        conn: psycopg.Connection,
+        vector: Vector,
+        exclude: frozenset[SongId],
+        k: int,
+        artists: frozenset[str] | None = None,
     ) -> list[Candidate]:
         # Filters are applied while scanning the index (pgvector >= 0.8), so excluded and
         # unplayable songs don't eat into the limit.
@@ -222,6 +235,7 @@ class PgNeighbours:
             (str(min(max(k, 40), MAX_EF_SEARCH)),),
         )
         text = to_pgvector(vector)
+        wanted = None if artists is None else [a for a in artists if parse_uuid(a)]
         rows = conn.execute(
             "select id, title, artist, 1 - (embedding <=> %s::vector), listen_count,"
             " artist_mbid::text"
@@ -229,9 +243,10 @@ class PgNeighbours:
             " where embedding is not null"
             "   and (apple_id is not null or youtube_video_id is not null)"
             "   and id <> all(%s)"
+            "   and (%s::uuid[] is null or artist_mbid = any(%s::uuid[]))"
             " order by embedding <=> %s::vector"
             " limit %s",
-            (text, list(exclude), text, k),
+            (text, list(exclude), wanted, wanted, text, k),
         ).fetchall()
         return [Candidate(r[0], r[1], r[2], float(r[3]), r[4], artist_mbid=r[5]) for r in rows]
 
@@ -330,10 +345,16 @@ class LocalNeighbours:
         return skip, apple_ids
 
     def nearest(
-        self, conn: psycopg.Connection, vector: Vector, exclude: frozenset[SongId], k: int
+        self,
+        conn: psycopg.Connection,
+        vector: Vector,
+        exclude: frozenset[SongId],
+        k: int,
+        artists: frozenset[str] | None = None,
     ) -> list[Candidate]:
         skip, _ = self._excluded(conn, exclude)
-        found = self.index.nearest(vector, k, exclude=skip)
+        within = None if artists is None else self.index.artists_rows(artists)
+        found = self.index.nearest(vector, k, exclude=skip, within=within)
         items = self.index.items([row for row, _ in found])
         seen: set[str] = set()
         candidates: list[Candidate] = []

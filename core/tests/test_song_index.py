@@ -51,6 +51,22 @@ def test_excluded_rows_are_never_neighbours(index: SongIndex) -> None:
     assert [row for row, _ in found] == [1, 3]
 
 
+def test_within_limits_neighbours_to_those_rows(index: SongIndex) -> None:
+    found = index.nearest(index.vector(0), k=10, within=np.array([1, 2, 4]))
+    assert [row for row, _ in found] == [1, 4]  # row 2 isn't playable
+    assert index.nearest(index.vector(0), k=10, within=np.array([], dtype=np.int64)) == []
+
+
+def test_within_and_exclude_together(index: SongIndex) -> None:
+    found = index.nearest(index.vector(0), k=10, exclude=np.array([1]), within=np.array([0, 1]))
+    assert [row for row, _ in found] == [0]
+
+
+def test_artists_rows_by_several_mbids(index: SongIndex) -> None:
+    assert index.artists_rows(["art2", "art1", "nope"]).tolist() == [0, 1, 2]
+    assert index.artists_rows([]).tolist() == []
+
+
 def test_a_songs_row_is_found_by_mbid_merged_key_apple_id_or_isrc(index: SongIndex) -> None:
     assert index.row_for(mbid="m1") == 1
     assert index.row_for(mbid="old3") == 3  # the model's key, a merged MBID
