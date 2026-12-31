@@ -64,10 +64,17 @@ class _Api:
         self._sleep = sleep
 
     def get_json(self, url: str, params: dict[str, str]) -> Any | None:
-        """GET JSON; None on 400/404; retries 429/5xx with exponential backoff."""
+        """GET JSON; None on 400/404; retries 429/5xx and network errors (dropped
+        connections, timeouts) with exponential backoff."""
         for attempt in range(self._retries + 1):
             self._limiter.wait()
-            response = self._client.get(url, params=params)
+            try:
+                response = self._client.get(url, params=params)
+            except httpx.TransportError:
+                if attempt == self._retries:
+                    raise
+                self._sleep(2.0**attempt)
+                continue
             if response.status_code in (400, 404):
                 return None
             if response.status_code == 429 or response.status_code >= 500:
@@ -160,7 +167,11 @@ class ListenBrainzSimilar(_Api):
             name = item.get("name")
             found.append(SimilarArtist(other, name if isinstance(name, str) else "", float(score)))
         found.sort(key=lambda s: -s.score)
-        return found
+        # The reply can list an artist twice; keep its best score (the first, once sorted).
+        best: dict[str, SimilarArtist] = {}
+        for s in found:
+            best.setdefault(s.mbid, s)
+        return list(best.values())
 
 
 @dataclass(slots=True)
