@@ -634,6 +634,8 @@ def test_labelled_stand_ins_use_the_stand_in_finders_and_the_labels_build() -> N
         "stand_in_personal_labels",
         "baseline_floor10",
         "baseline_replays",
+        "old_dummy",
+        "similar_artists",
     ]
 
 
