@@ -121,7 +121,7 @@ uv run python -m kwamz_pipeline.personal replays "<export>/Apple_Media_Services/
 - Writes `data/personal/replays.json` (git-ignored): each song played to the end (Apple's natural end of track) on at least 5 different days (`--min-days`), with its title and artist as the export spells them, its Apple IDs (played as, plus library tracks with the same normalised title and artist, so a single and its album version count together) and its counts. Counting days, not plays, means a song looped all afternoon counts once.
 - The API finds each song in the model by Apple ID, else by title and artist, and adds half a like to the model's artist for it, and to each name in that credit ("A feat. B" counts for A's and B's own songs too, once per song). Songs the model doesn't know are left out. The songs are found on the owner's first radio (about 10 s, once per process), not at startup.
 - Needs `ITEM2VEC_INDEX_DIR`, `ITEM2VEC_PERSONAL_DIR` and `ITEM2VEC_PERSONAL_OWNER`. A missing or unreadable replays file is skipped with a warning.
-- Off for normal radios unless `ITEM2VEC_REPLAYS=true`; the `baseline_replays` method has it on, for the owner's checks only. Like `ITEM2VEC_LABELS`, `ITEM2VEC_REPLAYS=true` also turns it on for every radio check method (so `baseline` is no longer the comparison without it): set it only once the blind comparison is done.
+- Off for normal radios unless `ITEM2VEC_REPLAYS=true`; the `baseline_replays` method has it on, for the owner's checks only. It never leaks into the other check methods (see "Radio methods").
 - When it counts, `model_version` ends in `+replays` (after `+labels`).
 
 ## Banned songs in saved radios
@@ -138,6 +138,10 @@ Bans never reorder or steer a radio. A song banned while its radio is open stays
 ## Radio methods
 
 `kwamz_api.generators.methods`: the ways of making a radio that a radio check compares, blind. A new method is a new module plus one line in `_all()`. A method never tops a short radio up.
+
+Every method sets its own switches (`check_settings`): the label filter, replays, the version match and the discovery floor are off unless the method is about that switch, whatever `ITEM2VEC_LABELS`, `ITEM2VEC_REPLAYS`, `ITEM2VEC_VERSIONS` or `ITEM2VEC_DISCOVERY_MIN_LISTENERS` say for normal radios. So `baseline` is always the radio without them, and a tester's two radios always differ only by labels.
+
+**Normal radios like a method:** `RADIO_GENERATOR=stand_in_labels` makes every normal radio the way the `stand_in_labels` method does (the seed through the stand-in finders, never the owner's playlists; label filter on; needs `ITEM2VEC_INDEX_DIR`). Other settings come from the environment as usual, and the usual fill still runs when no stand-in is found at all (a filtered radio stays short).
 
 | Method | What |
 |---|---|

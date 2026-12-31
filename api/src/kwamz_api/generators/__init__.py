@@ -8,7 +8,19 @@ from kwamz_core.radio import GeneratorDeps, RadioGenerator
 
 type GeneratorFactory = Callable[[GeneratorDeps], RadioGenerator]
 
-BUILT_IN: dict[str, GeneratorFactory] = {"dummy": dummy.build, "item2vec": item2vec.build}
+
+def _stand_in_labels(deps: GeneratorDeps) -> RadioGenerator:
+    """The `stand_in_labels` radio-check method, for normal radios (see its `radio`)."""
+    from kwamz_api.generators.methods import stand_in_labels
+
+    return stand_in_labels.radio(deps)
+
+
+BUILT_IN: dict[str, GeneratorFactory] = {
+    "dummy": dummy.build,
+    "item2vec": item2vec.build,
+    "stand_in_labels": _stand_in_labels,
+}
 
 
 def load_generator(spec: str, deps: GeneratorDeps) -> RadioGenerator | None:
