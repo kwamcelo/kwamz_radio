@@ -7,7 +7,7 @@ without the MusicBrainz tag file."""
 from collections.abc import Sequence
 
 from kwamz_api.generators.item2vec import Item2VecGenerator, Item2VecSettings, neighbours_from
-from kwamz_api.generators.methods import NoFill, RadioMethod
+from kwamz_api.generators.methods import NoFill, RadioMethod, check_settings
 from kwamz_api.generators.seeds import SeedFinder
 from kwamz_core.radio import GeneratorDeps, RadioGenerator
 
@@ -20,7 +20,7 @@ def has_labels() -> bool:
 
 def build(deps: GeneratorDeps, finders: Sequence[SeedFinder] | None = None) -> RadioGenerator:
     """Like `baseline.build`, with the label filter on."""
-    settings = Item2VecSettings().model_copy(update={"labels": True})
+    settings = check_settings(labels=True)
     neighbours = neighbours_from(settings, deps.catalog, finders)
     return Item2VecGenerator(deps, settings, fill=NoFill(), neighbours=neighbours)
 

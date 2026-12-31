@@ -10,10 +10,15 @@ A forced stand-in method (`forced_stand_in`) treats every seed as unknown: it sk
 finders that find the seed itself, so even a seed the model knows gets a stand-in. For
 those seeds a check also saves how close the stand-in is to the real seed. A method a
 check can't build here (`available`, e.g. no local index) is left out of the check.
+
+Every method sets its own switches (`check_settings`): what .env turns on for normal
+radios (ITEM2VEC_LABELS, ...) never leaks into a check, so `baseline` stays the radio
+without them.
 """
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 from uuid import UUID
 
 import psycopg
@@ -21,6 +26,9 @@ import psycopg
 from kwamz_api.generators.seeds import STAND_IN_FINDERS, SeedFinder, StandIn
 from kwamz_core.radio import RADIO_LENGTH, GeneratorDeps, RadioGenerator, RadioResult
 from kwamz_core.songs import Song, SongId
+
+if TYPE_CHECKING:
+    from kwamz_api.generators.item2vec import Item2VecSettings
 
 type RunForced = Callable[
     [psycopg.Connection, RadioGenerator, UUID, Song, int, frozenset[SongId]],
@@ -47,6 +55,22 @@ class RadioMethod:
     available: Callable[[], bool] = _always
     # Whether it applies to this user's checks (e.g. only the owner's playlists).
     for_user: Callable[[UUID], bool] = _anyone
+
+
+# The switches a check compares, all off unless a method turns them on.
+SWITCHES_OFF: dict[str, Any] = {
+    "labels": False,
+    "replays": False,
+    "versions": False,
+    "discovery_min_listeners": 0,
+}
+
+
+def check_settings(**on: Any) -> "Item2VecSettings":
+    """The settings from .env with every switch off, then the ones a method turns on."""
+    from kwamz_api.generators.item2vec import Item2VecSettings
+
+    return Item2VecSettings().model_copy(update=SWITCHES_OFF | on)
 
 
 def has_local_index() -> bool:

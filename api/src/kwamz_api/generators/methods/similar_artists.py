@@ -19,8 +19,8 @@ from uuid import UUID
 import psycopg
 
 from kwamz_api.generators import lookups
-from kwamz_api.generators.item2vec import Item2VecGenerator, Item2VecSettings, neighbours_from
-from kwamz_api.generators.methods import NoFill, RadioMethod, has_local_index
+from kwamz_api.generators.item2vec import Item2VecGenerator, neighbours_from
+from kwamz_api.generators.methods import NoFill, RadioMethod, check_settings, has_local_index
 from kwamz_api.generators.neighbours import LocalNeighbours
 from kwamz_core.radio import Catalog, GeneratorDeps, RadioGenerator
 from kwamz_core.song_index import SongIndex
@@ -104,7 +104,7 @@ def _call[T](fn: Callable[[], T], default: T) -> T:
 
 
 def build(deps: GeneratorDeps) -> RadioGenerator:
-    settings = Item2VecSettings()
+    settings = check_settings()
     neighbours = neighbours_from(settings, deps.catalog)
     if not isinstance(neighbours, LocalNeighbours):  # `available` makes this unreachable
         raise RuntimeError("the similar_artists method needs the local index")

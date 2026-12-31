@@ -4,13 +4,13 @@ blind with `baseline`. Only for the owner's checks, and only with the local inde
 replays file (ITEM2VEC_PERSONAL_DIR/replays.json)."""
 
 from kwamz_api.generators.item2vec import Item2VecGenerator, Item2VecSettings, neighbours_from
-from kwamz_api.generators.methods import NoFill, RadioMethod, is_personal_owner
+from kwamz_api.generators.methods import NoFill, RadioMethod, check_settings, is_personal_owner
 from kwamz_core.radio import GeneratorDeps, RadioGenerator
 from kwamz_core.replays import Replays
 
 
 def build(deps: GeneratorDeps) -> RadioGenerator:
-    settings = Item2VecSettings().model_copy(update={"replays": True})
+    settings = check_settings(replays=True)
     neighbours = neighbours_from(settings, deps.catalog)
     return Item2VecGenerator(deps, settings, fill=NoFill(), neighbours=neighbours)
 
