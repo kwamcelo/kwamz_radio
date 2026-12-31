@@ -205,6 +205,38 @@ def test_nearest_unmatched_finds_named_songs_without_an_apple_id(tmp_path: Path)
     assert [row for row, _ in index.nearest(query, 5)] == [0]
 
 
+def test_instrumental_rows_by_title(tmp_path: Path) -> None:
+    titles = ["Song", "Song (Instrumental)", "song - inst", None, "Instinct", "Beat [Inst.]"]
+    items = [{"key": f"k{i}", "title": t} for i, t in enumerate(titles)]
+    index = SongIndex.load(write_index(tmp_path / "index", items, [[1, 0]] * len(titles)))
+
+    assert index.instrumental_rows().tolist() == [1, 2, 5]
+
+
+def test_live_rows_by_title(tmp_path: Path) -> None:
+    titles = ["Song", "Song (Live)", "Live and Let Die", "Song - Live at Wembley", None]
+    items = [{"key": f"k{i}", "title": t} for i, t in enumerate(titles)]
+    index = SongIndex.load(write_index(tmp_path / "index", items, [[1, 0]] * len(titles)))
+
+    assert index.live_rows().tolist() == [1, 3]
+
+
+def test_nearest_unmatched_within_rows(tmp_path: Path) -> None:
+    items = [
+        {"key": "k0", "apple_id": "a0", "title": "Played", "artist": "A"},
+        {"key": "k1", "title": "Close", "artist": "B"},
+        {"key": "k2", "title": "Closer", "artist": "C"},
+        {"key": "k3", "title": "Far", "artist": "D"},
+    ]
+    vectors = [[1, 0], [0.8, 0.2], [1, 0.05], [-1, 0]]
+    index = SongIndex.load(write_index(tmp_path / "index", items, vectors), unmatched=True)
+    query = np.array([1, 0], np.float32)
+
+    found = index.nearest_unmatched(query, 5, within=np.array([0, 1, 3]))
+    assert [row for row, _ in found] == [1, 3]  # row 0 is playable, not unmatched
+    assert index.nearest_unmatched(query, 5, within=np.array([], dtype=np.int64)) == []
+
+
 def test_items_carry_their_distinct_listeners(tmp_path: Path) -> None:
     items = [{"key": "k0"}, {"key": "k1"}, {"key": "k2"}]
     folder = write_index(tmp_path / "index", items, [[1, 0]] * 3, listeners=[12, None, 0])

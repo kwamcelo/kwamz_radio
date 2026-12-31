@@ -92,6 +92,7 @@ from kwamz_core.radio import (
 from kwamz_core.replays import Replays
 from kwamz_core.song_index import SongIndex, credit_parts
 from kwamz_core.songs import Song, SongId, get_songs
+from kwamz_core.titles import matching
 
 log = logging.getLogger(__name__)
 
@@ -161,6 +162,11 @@ class Item2VecSettings(BaseSettings):
     # `labels_path`: artist_tags.parquet from `python -m kwamz_pipeline.musicbrainz tags`.
     labels: bool = False
     labels_path: Path | None = None
+    # Version match, by title (kwamz_core.titles): an instrumental seed gets only
+    # instrumentals and any other seed none; live versions only when the seed is one. Off
+    # for normal radios unless set; the `baseline_versions` radio method always has it.
+    # A radio it makes short stays short.
+    versions: bool = False
     labels_min_votes: int = Field(default=1, ge=1)
     labels_min_similarity: float = 0.15
     # Discogs styles for artists without MusicBrainz genre tags: artist_styles.parquet
@@ -196,6 +202,7 @@ def radio_version(
     labels: bool = False,
     discogs: bool = False,
     replays: bool = False,
+    versions: bool = False,
     scope: str | None = None,
 ) -> str:
     """The model and re-ranker (`base`), then what else shaped this radio, always in
@@ -205,6 +212,7 @@ def radio_version(
     steps = (
         ("labels-dc" if discogs else "labels", labels),
         ("replays", replays),
+        ("versions", versions),
         (scope or "", scope is not None),
     )
     return base + "".join(f"+{name}" for name, on in steps if on)
@@ -524,7 +532,7 @@ class Item2VecGenerator:
         strategy: SeedStrategy | None = None
         query: FoundSeed | None = None
         picked: list[Candidate] = []
-        filtered = False  # by the label filter or an artist scope
+        filtered = False  # by the label filter, an artist scope or the version match
         s = self._settings
         exclude = exclude | {seed.id}
         with self._pool.connection() as conn:
@@ -540,36 +548,43 @@ class Item2VecGenerator:
                 if self._scope is not None:
                     artists = self._scope.artists(conn, seed, query.artist_mbid)
                     keep = _both(keep, artists)
-                filtered = keep is not None
+                kind = matching(seed.title) if s.versions else None
+                filtered = keep is not None or kind is not None
                 version = self.version = radio_version(
                     base,
                     labels=labelled,
                     discogs=labelled and self._labels is not None and self._labels.uses_discogs,
                     replays=replayed,
+                    versions=s.versions,
                     scope=self._scope.version if self._scope is not None else None,
                 )
                 candidates = _kept(
-                    keep, self._neighbours.nearest(conn, vector, exclude, s.candidates, artists)
+                    keep,
+                    self._neighbours.nearest(
+                        conn, vector, exclude, s.candidates, artists, versions=kind
+                    ),
                 )
                 # Once per radio: the widened pass below reuses what Apple search found.
                 budget = wait_for(s.apple_search_budget_s)
                 found = self._neighbours.searched(
-                    conn, vector, exclude, candidates, n, budget, keep
+                    conn, vector, exclude, candidates, n, budget, keep, versions=kind
                 )
                 ranked = rerank(seed, [*candidates, *found], affinity, s, n)
                 if len(ranked) < n and s.widen_to > s.candidates:
                     # Too few close songs left (bans, a strict method): look further down.
                     candidates = _kept(
                         keep,
-                        self._neighbours.nearest(conn, vector, exclude, s.widen_to, artists),
+                        self._neighbours.nearest(
+                            conn, vector, exclude, s.widen_to, artists, versions=kind
+                        ),
                     )
                     ranked = rerank(seed, [*candidates, *found], affinity, s, n)
                 by_id = {c.id: c for c in [*candidates, *found]}
                 picked = self._neighbours.store(conn, [by_id[i] for i in ranked])
                 picked = _unique(picked, exclude)
         tracks = [c.id for c in picked]
-        # A radio the label filter or a scope made short stays short: the fill isn't
-        # filtered.
+        # A radio the label filter, a scope or the version match made short stays
+        # short: the fill isn't filtered.
         if len(tracks) < n and not filtered:
             tracks = self._fill_up(user_id, seed, n, exclude, picked)
         # Nothing in item2vec space to go on: the radio is the dummy's, which starts from

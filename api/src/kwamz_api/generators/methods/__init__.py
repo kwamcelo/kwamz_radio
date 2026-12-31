@@ -137,6 +137,7 @@ def _all() -> tuple[RadioMethod, ...]:
         baseline_floor10,
         baseline_labels,
         baseline_replays,
+        baseline_versions,
         old_dummy,
         similar_artists,
         stand_in,
@@ -156,6 +157,7 @@ def _all() -> tuple[RadioMethod, ...]:
         baseline_replays.METHOD,
         old_dummy.METHOD,
         similar_artists.METHOD,
+        baseline_versions.METHOD,
     )
 
 

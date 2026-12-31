@@ -35,6 +35,7 @@ import pyarrow.compute as _pc
 import pyarrow.parquet as pq
 
 from kwamz_core.resolver import normalize
+from kwamz_core.titles import INSTRUMENTAL, LIVE
 
 # pyarrow.compute's functions are generated at import time: pyright can't see them.
 pc: Any = _pc
@@ -278,6 +279,7 @@ class SongIndex:
         )
         self._unit = _unit_rows(np.asarray(vectors[self._playable], dtype=np.float32))
         self._artist_lower: pa.ChunkedArray | None = None
+        self._titled: dict[str, Rows] = {}
         # Finds nothing for an index built before names.parquet.
         self._names = NameTable(names, items)
         # Distinct listeners per row (-1 = unknown), ~45 MB; None without the file.
@@ -397,6 +399,24 @@ class SongIndex:
         hit = pc.is_in(self._items["artist_mbid"], value_set=wanted)
         return np.flatnonzero(pc.fill_null(hit, False).to_numpy(zero_copy_only=False))
 
+    def instrumental_rows(self) -> Rows:
+        """Every model song whose title marks it as an instrumental (`kwamz_core.titles`)."""
+        return self._titled_rows(INSTRUMENTAL.pattern)
+
+    def live_rows(self) -> Rows:
+        """Every model song whose title marks it as a live version (`kwamz_core.titles`)."""
+        return self._titled_rows(LIVE.pattern)
+
+    def _titled_rows(self, pattern: str) -> Rows:
+        """Rows whose title matches `pattern` (case ignored). Worked out on first use
+        (under a second over millions of titles), then kept."""
+        if pattern not in self._titled:
+            hit = pc.match_substring_regex(self._items["title"], pattern, ignore_case=True)
+            self._titled[pattern] = np.flatnonzero(
+                pc.fill_null(hit, False).to_numpy(zero_copy_only=False)
+            )
+        return self._titled[pattern]
+
     def genre_rows(self, genres: Sequence[str]) -> Rows:
         """Playable songs sharing the most of these Apple genres with the seed (all of
         them equally: never ranked by popularity)."""
@@ -469,7 +489,7 @@ class SongIndex:
         return _top(self._playable, sims, k)
 
     def nearest_unmatched(
-        self, vector: Vector, k: int, exclude: Rows | None = None
+        self, vector: Vector, k: int, exclude: Rows | None = None, within: Rows | None = None
     ) -> list[tuple[int, float]]:
         """Like `nearest`, among the songs without an Apple ID that have a title and
         artist to search Apple for. Empty unless loaded with `unmatched=True`."""
@@ -486,6 +506,12 @@ class SongIndex:
             buf = block[: len(chunk)]
             buf[...] = chunk
             np.matmul(buf, query, out=sims[start : start + len(chunk)])
+        if within is not None:
+            within = np.asarray(within, dtype=np.int64)
+            at = np.clip(np.searchsorted(self._unmatched, within), 0, len(self._unmatched) - 1)
+            allowed = np.zeros(len(sims), dtype=bool)
+            allowed[at[self._unmatched[at] == within]] = True
+            sims[~allowed] = -np.inf
         if exclude is not None and len(exclude):
             sims[np.isin(self._unmatched, exclude)] = -np.inf
         return _top(self._unmatched, sims, k)

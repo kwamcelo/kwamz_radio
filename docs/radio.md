@@ -81,6 +81,20 @@ With `ITEM2VEC_DISCOVERY_MIN_LISTENERS=10`, only songs at least 10 distinct List
   - With the file loaded, a filtered radio's `model_version` ends in `+labels-dc` instead of `+labels`. Unset or missing file: MusicBrainz only, as before.
 - When it runs, `model_version` ends in `+labels`, the app shows the MusicBrainz credit with the radio, and a short radio stays short: no fill from the dummy.
 
+## Version match
+
+`kwamz_core.titles`: the model learns from what's played together, not from sound, so it can't tell which version of a song it has, and Apple previews may not be analysed. The title is the only signal:
+
+- **Instrumental:** "instrumental" anywhere, or "inst" after a bracket or dash ("Song (Instrumental)", "song - inst", "Beat [Inst.]"; not "Instinct"). About 58k of the model's 11.3M songs.
+- **Live:** "live" inside brackets or after a spaced dash ("Song (Live)", "Song (Live @ San Siro 2025)", "Song (Apple Music Live)", "Song - Live at Wembley"; not "Live and Let Die"). About 115k songs.
+
+With the match on:
+
+- An instrumental seed gets only instrumentals: neighbours (and Apple search's lookups) come only from those songs, closest first. Any other seed gets none.
+- A live seed may get live versions and studio songs alike. Any other seed gets no live versions.
+- **Where it's on:** the `baseline_versions` radio method, and normal radios only with `ITEM2VEC_VERSIONS=true` (off by default).
+- When it runs, `model_version` ends in `+versions`, and a short radio stays short: no fill from the dummy.
+
 ## Personal playlists (owner only)
 
 A seed the model doesn't know (e.g. a song not in MusicBrainz) can stand in with the songs the owner has put in playlists with it (`fallback_personal`), before the artist fallbacks. The playlists come from the owner's Apple Music export and stay on the owner's machine: never in Supabase, R2 or the shared model, and nothing is looked up online.
@@ -134,6 +148,7 @@ Bans never reorder or steer a radio. A song banned while its radio is open stays
 | `baseline_floor10` | `baseline` with the trust floor at 10 listeners. Needs a current `listeners.parquet`. |
 | `baseline_replays` | `baseline` with [replays](#replays-count-as-likes-owner-only) on. Owner only; needs the local index and `replays.json`. |
 | `similar_artists` | `baseline`, but only songs by the seed artist's similar artists (ListenBrainz's `similar_artists` merged with Apple's list, matched to the model through their top songs' Apple IDs; the seed's own artist left out), closest to the seed first. Short radios stay short. Needs the local index. |
+| `baseline_versions` | `baseline` with the version match on: instrumentals only for instrumental seeds (and only instrumentals), live versions only for live seeds (see "Version match"). Short radios stay short. |
 | `old_dummy` | The pre-item2vec radio (`dummy-v1`): the seed artist's songs, then similar artists' Apple top songs, then charts. Only to compare against. |
 
 - A **forced stand-in** (`forced_stand_in`) skips the finders marked `@finds_seed_itself`, so even a seed the model knows gets a stand-in, never built from any index row that is the seed (same MBID, Apple ID or ISRC, or a copy by title and artist). Needs the local index; `stand_in_personal` also needs `ITEM2VEC_PERSONAL_*`.
