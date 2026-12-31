@@ -47,6 +47,7 @@ from kwamz_core.radio import SeedStrategy
 from kwamz_core.resolver import ResolvedSong, upsert_resolved_song
 from kwamz_core.song_index import Rows, SongIndex, Vector
 from kwamz_core.songs import AppleSong, Song, SongId
+from kwamz_core.titles import INSTRUMENTAL_PG, LIVE_PG, Versions
 
 NO_MODEL = "item2vec-none"
 
@@ -98,9 +99,11 @@ class Neighbours(Protocol):
         exclude: frozenset[SongId],
         k: int,
         artists: frozenset[str] | None = None,
+        versions: Versions | None = None,
     ) -> list[Candidate]:
         """The k nearest playable songs; with `artists`, only songs whose (first credited)
-        artist MBID is one of them."""
+        artist MBID is one of them; with `versions`, only the versions it allows, by title
+        (`kwamz_core.titles`)."""
         ...
 
     def searched(
@@ -112,10 +115,11 @@ class Neighbours(Protocol):
         n: int,
         budget_s: float,
         keep: ArtistFilter | None = None,
+        versions: Versions | None = None,
     ) -> list[Candidate]:
         """More candidates, found by searching Apple for close songs it has no Apple ID
         for, waiting at most `budget_s`; with `keep`, only songs by artists it keeps are
-        looked up. Asked once per radio."""
+        looked up; `versions` as in `nearest`. Asked once per radio."""
         ...
 
     def store(self, conn: psycopg.Connection, picked: Sequence[Candidate]) -> list[Candidate]:
@@ -226,6 +230,7 @@ class PgNeighbours:
         exclude: frozenset[SongId],
         k: int,
         artists: frozenset[str] | None = None,
+        versions: Versions | None = None,
     ) -> list[Candidate]:
         # Filters are applied while scanning the index (pgvector >= 0.8), so excluded and
         # unplayable songs don't eat into the limit.
@@ -236,6 +241,7 @@ class PgNeighbours:
         )
         text = to_pgvector(vector)
         wanted = None if artists is None else [a for a in artists if parse_uuid(a)]
+        v = versions or Versions()
         rows = conn.execute(
             "select id, title, artist, 1 - (embedding <=> %s::vector), listen_count,"
             " artist_mbid::text"
@@ -244,9 +250,24 @@ class PgNeighbours:
             "   and (apple_id is not null or youtube_video_id is not null)"
             "   and id <> all(%s)"
             "   and (%s::uuid[] is null or artist_mbid = any(%s::uuid[]))"
+            "   and (%s::boolean is null or (title ~* %s) = %s::boolean)"
+            "   and (%s::boolean is null or (title ~* %s) = %s::boolean)"
             " order by embedding <=> %s::vector"
             " limit %s",
-            (text, list(exclude), wanted, wanted, text, k),
+            (
+                text,
+                list(exclude),
+                wanted,
+                wanted,
+                v.instrumental,
+                INSTRUMENTAL_PG,
+                v.instrumental,
+                v.live,
+                LIVE_PG,
+                v.live,
+                text,
+                k,
+            ),  # fmt: skip
         ).fetchall()
         return [Candidate(r[0], r[1], r[2], float(r[3]), r[4], artist_mbid=r[5]) for r in rows]
 
@@ -259,6 +280,7 @@ class PgNeighbours:
         n: int,
         budget_s: float,
         keep: ArtistFilter | None = None,
+        versions: Versions | None = None,
     ) -> list[Candidate]:
         return []
 
@@ -351,9 +373,11 @@ class LocalNeighbours:
         exclude: frozenset[SongId],
         k: int,
         artists: frozenset[str] | None = None,
+        versions: Versions | None = None,
     ) -> list[Candidate]:
         skip, _ = self._excluded(conn, exclude)
         within = None if artists is None else self.index.artists_rows(artists)
+        skip, within = self._versions(skip, within, versions)
         found = self.index.nearest(vector, k, exclude=skip, within=within)
         items = self.index.items([row for row, _ in found])
         seen: set[str] = set()
@@ -387,6 +411,7 @@ class LocalNeighbours:
         n: int,
         budget_s: float,
         keep: ArtistFilter | None = None,
+        versions: Versions | None = None,
     ) -> list[Candidate]:
         """Songs without an Apple ID in the index that are closer than the candidate at
         2 x n (the weakest when there are fewer) and that Apple search finds. None to
@@ -398,9 +423,12 @@ class LocalNeighbours:
         close = candidates[: 2 * n]
         cutoff = close[-1].similarity if close else -math.inf
         skip, excluded_apple_ids = self._excluded(conn, exclude)
+        skip, within = self._versions(skip, None, versions)
         found = [
             (row, sim)
-            for row, sim in self.index.nearest_unmatched(vector, self.search_neighbours, skip)
+            for row, sim in self.index.nearest_unmatched(
+                vector, self.search_neighbours, skip, within
+            )
             if sim > cutoff
         ]
         if not found:
@@ -434,6 +462,22 @@ class LocalNeighbours:
                 )
             )
         return extra
+
+    def _versions(
+        self, skip: Rows, within: Rows | None, versions: Versions | None
+    ) -> tuple[Rows, Rows | None]:
+        """`skip` and `within` narrowed to the versions `versions` allows."""
+        if versions is None:
+            return skip, within
+        for only, rows in (
+            (versions.instrumental, self.index.instrumental_rows),
+            (versions.live, self.index.live_rows),
+        ):
+            if only is True:
+                within = rows() if within is None else np.intersect1d(within, rows())
+            elif only is False:
+                skip = np.concatenate([skip, rows()])
+        return skip, within
 
     def store(self, conn: psycopg.Connection, picked: Sequence[Candidate]) -> list[Candidate]:
         """Candidates whose `songs` row can't carry their Apple ID (the MBID's row is
